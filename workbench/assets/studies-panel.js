@@ -1,6 +1,5 @@
 // studies-panel.js — a dockable "Studies" panel built on VivPanelDock, the same
-// engine the Chat (#viv-ai-panel), Code (#viv-code-rail) and Graph
-// (#viv-graph-panel) panels use.
+// engine the Chat (#viv-ai-panel) and Code (#viv-code-rail) panels use.
 //
 // Rather than live permanently in the left rail, the per-investigation study
 // browser (#viv-rail-studies-section — its search field + the dependency-ordered
@@ -29,6 +28,12 @@
   var autoOpened = false; // one-shot latch: the default-open has fired once studies appeared
 
   function el(id) { return document.getElementById(id); }
+  // The rail launcher's own icon markup, reused as the dock panel's icon so the
+  // phone bottom-bar tab matches the rail from one source (no copied SVG).
+  function railIcon(toggleId) {
+    var t = el(toggleId), i = t && t.querySelector('.viv-rail-link-icon');
+    return i ? i.innerHTML : '';
+  }
 
   // The rail "Studies" tab stays highlighted while the panel is open OR popped
   // out into its own window (VivPanelDock only reflects the docked-open state).
@@ -53,6 +58,34 @@
     var head = el('viv-rail-studies-head');
     if (head) head.hidden = false;
     return true;
+  }
+
+  // Dual-representation sync, mirroring study-panel.js. The compact study browser
+  // (#viv-rail-studies-section — the search field + the dependency-ordered study
+  // tree) is a SINGLE element. Show it in whichever surface is active: the
+  // #page-studies CENTER TAB when that page is active, otherwise the dock panel
+  // body. In the center tab, hide #page-studies' own full-grid browse chrome
+  // (title / lead / filter-sort toolbar / big cards) via `.studies-compact`, so the
+  // main window looks EXACTLY like the dockable side window. Driven by the one-shot
+  // viv:page-switch event (dispatched by _switchPage).
+  function syncStudiesSurface() {
+    var sec = el(SECTION_ID); if (!sec) return;
+    var pageEl = el('page-studies');
+    var body = el(BODY_ID);
+    var pageActive = !!(pageEl && pageEl.classList.contains('active'));
+    if (pageActive && pageEl) {
+      if (sec.parentNode !== pageEl) pageEl.appendChild(sec);
+      sec.hidden = false;
+      var head = el('viv-rail-studies-head'); if (head) head.hidden = false;
+      pageEl.classList.add('studies-compact');
+    } else {
+      // Not the active center page. Return the section to the dock body ONLY in dock
+      // mode (ctl present); in explicit page/window placement (ctl null) leave it
+      // where it is so init doesn't yank it out of the rail.
+      if (ctl && body && sec.parentNode !== body) body.appendChild(sec);
+      sec.hidden = false;
+      if (pageEl) pageEl.classList.remove('studies-compact');
+    }
   }
 
   function hasStudies() {
@@ -114,37 +147,67 @@
 
   function init() {
     var panel = el(PANEL_ID);
-    var layout = document.querySelector('.viv-layout');
-    var mainEl = document.querySelector('.viv-main');
-    if (!panel || !layout || !mainEl || !global.VivPanelDock) return;
+    if (!panel || !global.VivPanelDock || !global.VivSurface) return;
 
-    sectionIntoPanel();
+    // NOTE: sectionIntoPanel() is NOT called here unconditionally any more. It moves the
+    // #page-studies study browser into the panel body, which is only correct when the panel
+    // is the active (docked/windowed) representation — in PAGE mode the section stays the
+    // page. So it runs only via the dock onOpen below (dock-mode behavior stays identical:
+    // onOpen → sectionIntoPanel → the section lives in the panel).
     var head = panel.querySelector('.viv-studies-head');
 
-    ctl = global.VivPanelDock.make({
-      panel: panel, layout: layout, mainEl: mainEl, key: 'studies',
-      label: 'Studies',
-      launcher: el(TOGGLE_ID),
-      docks: ['left', 'right', 'bottom', 'top'],
-      resizeHandle: 'viv-studies-resize-handle',
-      dragHandles: head ? [head] : [],
-      // Pop out into a window; the docked panel then closes (it lives in the
-      // window now), but the rail tab stays highlighted while that window is open.
-      popout: function () {
-        popoutWin = global.VivPanelDock.popout('studies');
-        userToggled();
-        if (ctl) ctl.close();
-        setTimeout(reflectLauncher, 60);
+    // viv-surface owns the mount now: it resolves the panel element and calls the dock
+    // engine from the base options (panel/layout/mainEl/key/label/launcher) and spreads our dockOpts
+    // on top. It places EAGERLY (DOM is ready at init time), so h.ctl is available here
+    // synchronously for the API/toggle wiring below. In page/window mode ctl stays null and
+    // the StudiesPanel methods / _openStudiesPanel no-op via their if (ctl) guards.
+    var h = global.VivSurface.register({
+      id: 'studies', group: 'study-tools', defaultMode: 'dock', allowedModes: ['page', 'dock', 'window'],
+      pageSel: '#page-studies', panelSel: '#' + PANEL_ID,
+      launcherSel: '#' + TOGGLE_ID, label: 'Studies',
+      dockOpts: {
+        // Reuse the rail launcher's own icon so the phone bottom-bar tab matches the
+        // rail (single source — no copied SVG). Falls back to '' if the rail is absent.
+        ghostIcon: railIcon(TOGGLE_ID),
+        route: 'investigations',                 // auto-open on the Investigations page; closes on other panel pages
+        docks: ['left', 'right', 'bottom', 'top'],
+        resizeHandle: 'viv-studies-resize-handle',
+        dragHandles: head ? [head] : [],
+        // Pop out into a window; the docked panel then closes (it lives in the
+        // window now), but the rail tab stays highlighted while that window is open.
+        popout: function () {
+          popoutWin = global.VivPanelDock.popout('studies');
+          userToggled();
+          if (ctl) ctl.close();
+          setTimeout(reflectLauncher, 60);
+        },
+        defaultDock: 'left', defaultSize: { side: 300, bottom: 280 },
+        onOpen: function () { sectionIntoPanel(); reflectLauncher(); },
+        // A USER-initiated close inside the popped-out window returns it to inline
+        // docking in the opener and closes this window. (Guarded against the
+        // init-time setOpen(false) that make() performs from stored state.)
+        onClose: function () { reflectLauncher(); if (initDone && inPopout()) returnInline(); },
       },
-      defaultDock: 'left', defaultSize: { side: 300, bottom: 280 },
-      onOpen: function () { sectionIntoPanel(); reflectLauncher(); },
-      // A USER-initiated close inside the popped-out window returns it to inline
-      // docking in the opener and closes this window. (Guarded against the
-      // init-time setOpen(false) that make() performs from stored state.)
-      onClose: function () { reflectLauncher(); if (initDone && inPopout()) returnInline(); },
     });
+    ctl = h && h.ctl;
 
-    // Public API — mirrors window.GraphPanel.* / window.ProcessCode.* so the panel
+    // Dock mode (ctl non-null): tuck the study-browser section into the (possibly closed)
+    // panel body NOW, exactly as init() did before the VivSurface migration. #viv-rail-studies-
+    // section is not hidden in the template, so relying only on the dock onOpen would leave it
+    // stray in the rail whenever the panel is CLOSED (a user who closed it; the mobile default
+    // where applyDefault leaves it closed). In page/window mode (ctl null) do NOT move it — the
+    // #page-studies section stays as the page. The onOpen handler also calls it (idempotent).
+    if (ctl) sectionIntoPanel();
+
+    // Keep the compact section in whichever surface is active (dock body vs the
+    // #page-studies center tab), so the main-window Studies tab shows the same
+    // browser as the dockable side window — not #page-studies' own full-grid page.
+    if (typeof global.addEventListener === 'function') {
+      global.addEventListener('viv:page-switch', function () { syncStudiesSurface(); });
+    }
+    syncStudiesSurface();
+
+    // Public API — mirrors window.ProcessCode.* so the panel
     // header buttons and the rail tab can call it. The user-facing entry points
     // record an explicit intent so applyDefault() stops overriding them.
     global.StudiesPanel = {
@@ -166,6 +229,7 @@
     var tog = el(TOGGLE_ID);
     if (tog) tog.addEventListener('click', function (ev) {
       ev.preventDefault();
+      if (!ctl) return;   // page/window mode: no dock ctl — viv-surface owns the launcher
       if (ctl.didDrag && ctl.didDrag()) return;   // a drag-to-dock isn't a toggle
       userToggled();
       ctl.toggle();
@@ -182,7 +246,7 @@
     // A ?popout=studies window always opens the panel (and still mounts the stepper).
     var isPopout = false;
     try { isPopout = /(?:^|[?&])popout=studies(?:&|$)/.test(global.location.search || ''); } catch (e) { /* ignore */ }
-    if (isPopout) { ctl.open(); onListRender(); }
+    if (isPopout) { if (ctl) ctl.open(); onListRender(); }
 
     onListRender();
     var host = el(LIST_ID);

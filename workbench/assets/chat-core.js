@@ -675,7 +675,10 @@
 
   // ── Docking (PyCharm-style: a panel can dock left, right, bottom or top) ─────────────
   var DOCKS = ['left', 'right', 'bottom', 'top'];
-  function validDock(d) { return DOCKS.indexOf(d) >= 0; }
+  // 'center' is a valid dock DESTINATION (the main window as a dock zone) but is NOT an
+  // EDGE: it is deliberately kept out of DOCKS so the edge-zone iteration, chat's own
+  // left/right/top/bottom drag, and the fit/clamp math never treat it as a side.
+  function validDock(d) { return d === 'center' || DOCKS.indexOf(d) >= 0; }
   // Which drop zone is the pointer over? Bottom/top bands first, then the left/right
   // thirds; the middle is "cancel". (Zones are shown as edge overlays while dragging.)
   function dropZone(x, y, w, h) {
@@ -691,6 +694,8 @@
   // bottom}), decide where a drop would land:
   //   {kind:'swap',   otherKey}        — over the CENTER of a panel → swap places
   //   {kind:'insert', side, relKey, after} — over a panel's edge → slot before/after it
+  //   {kind:'tab',    relKey}          — over a panel's title-bar band (its optional `tb`
+  //                                      px, measured down from `top`) → merge as a tab
   //   {kind:'edge',   side}            — over an empty edge band → dock to that side
   //   null                             — the dead middle → no-op
   // Pure + deterministic for unit tests. Panels are stacked vertically on left/
@@ -699,7 +704,16 @@
     panels = panels || [];
     for (var i = 0; i < panels.length; i++) {
       var p = panels[i];
+      // A CENTER-docked panel is never its own tab/split/insert target: the center is
+      // one shared tab group reached through the "+ Add tab" center zone, and its tab
+      // band (the .vp-tabs strip) sits right under the center zone — so a per-panel tab
+      // merge here just drew a SECOND "Tab" highlight overlapping "+ Add tab". Skip it;
+      // the center zone is the sole affordance over the tab strip.
+      if (p.side === 'center') continue;
       if (x >= p.left && x <= p.right && y >= p.top && y <= p.bottom) {
+        // Title-bar band → tab merge. Checked first so it wins over split/insert;
+        // a panel without a positive `tb` has no tab zone and falls through.
+        if (p.tb > 0 && (y - p.top) <= p.tb) return { kind: 'tab', relKey: p.key };
         var vertical = (p.side === 'left' || p.side === 'right');
         var pw = p.right - p.left, ph = p.bottom - p.top;
         var fx = pw > 0 ? (x - p.left) / pw : 0.5;
@@ -724,11 +738,15 @@
   // window size.
   function clampDock(dock, size, vw, vh) {
     var n = Math.round(+size) || 0;
+    if (dock === 'center') return n;   // the center fills the main area; it is not edge-sized
+
     if (dock === 'bottom' || dock === 'top') return Math.max(110, Math.min(n, Math.max(110, Math.floor(vh * 0.7))));
-    var cap = Math.floor(vw * 0.6);                              // never more than 60% of the window...
-    // Allow docked panels to shrink down near the collapse threshold (drag past
-    // COLLAPSE_AT in panel-dock.js to collapse to a strip); min ~80px, max 720.
-    return Math.max(Math.min(80, cap), Math.min(n, Math.min(720, cap)));
+    var cap = Math.floor(vw * 0.88);                            // a docked panel may take up to 88%
+    // of the window, so the panel it sits beside (e.g. the investigation next to a
+    // widened Study window) can be dragged VERY narrow (~12% of the window). Still
+    // clamps to a usable min (~80px; drag past COLLAPSE_AT in panel-dock.js to
+    // collapse to a strip). The old min(720, 60%) cap locked the neighbour at ≥40%.
+    return Math.max(Math.min(80, cap), Math.min(n, cap));
   }
 
   var api = {

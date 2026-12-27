@@ -1034,6 +1034,15 @@
   // Local↔Cloud in place, so you switch where a Run executes without leaving the
   // card for the Source panel's toggle. Snapshot/static mode (no VivEnv) leaves
   // the badge as a passive label.
+  // A Run would go to compose-api unsigned (compose-api allows anonymous runs, so the badge itself stays "Runs:
+  // Cloud"): offer the person's sign-in right beside the badge, where they look, rather than only on the Source page.
+  // `signed_in` is the preflight's (remote_run_compose.dispatch_preflight); the flow is static/compose-signin.js's, and
+  // it is offered only where that flow says a sign-in here would sign the calls in (ComposeSignin.available()).
+  function _signInOffered(pf) {
+    return !!(pf && pf.target === 'deployment' && pf.signed_in === false &&
+              window.ComposeSignin && typeof window.ComposeSignin.start === 'function' &&
+              window.ComposeSignin.available());
+  }
   function _runTargetClickable() {
     return !!(window.VivEnv && typeof window.VivEnv.setScope === 'function');
   }
@@ -1041,15 +1050,25 @@
     var badges = document.querySelectorAll('.pcard-runtarget[data-role="runtarget"]');
     if (!badges.length) return;
     if (pf !== undefined) window._lastRunTargetPreflight = pf;  // cache for scope-change re-apply
-    var t = _computeRunTarget(pf !== undefined ? pf : window._lastRunTargetPreflight);
+    var shared = pf !== undefined ? pf : window._lastRunTargetPreflight;
     var clickable = _runTargetClickable();
     badges.forEach(function (b) {
+      // A card's own answer (compose-api would refuse a class this composite names) replaces the workspace's.
+      var own = (window._compositePreflight || {})[b.getAttribute('data-composite')];
+      var t = _computeRunTarget(own || shared);
       b.textContent = t.label;
       b.title = t.tip + (clickable ? ' — click to switch Local ⇄ Cloud.' : '');
       b.style.background = t.bg; b.style.color = t.fg;
       b.style.cursor = clickable ? 'pointer' : '';
       b.setAttribute('data-clickable', clickable ? '1' : '0');
     });
+    var offer = _signInOffered(pf !== undefined ? pf : window._lastRunTargetPreflight);
+    document.querySelectorAll('.pcard-signin[data-role="signin"]').forEach(function (a) {
+      a.style.display = offer ? 'inline-block' : 'none';
+    });
+    // "Commit and build" (static/compose-build.js) reads the same preflight: its `build` and the version
+    // built from HEAD (`environment_version`).
+    if (window.ComposeBuild) window.ComposeBuild.apply(pf !== undefined ? pf : window._lastRunTargetPreflight);
   }
   window._applyRunTargetBadges = _applyRunTargetBadges;
   // Re-reflect the badge live when the Environment scope / selected build changes
@@ -1058,16 +1077,71 @@
   // One delegated handler for the clickable chip: flip scope to the OTHER target.
   // Registered once; badges are re-created per render, so delegation (not per-badge
   // listeners) avoids duplicates/leaks. viv:envchange then re-applies every badge.
-  document.addEventListener('click', function (ev) {
+  function _onRunTargetClick(ev) {
+    var signIn = ev.target && ev.target.closest && ev.target.closest('.pcard-signin[data-role="signin"]');
+    if (signIn) {
+      ev.preventDefault(); ev.stopPropagation();
+      if (window.ComposeSignin) window.ComposeSignin.start('auto');
+      return;
+    }
     var chip = ev.target && ev.target.closest && ev.target.closest('.pcard-runtarget[data-role="runtarget"]');
     if (!chip || chip.getAttribute('data-clickable') !== '1') return;
     if (!_runTargetClickable()) return;
     ev.preventDefault(); ev.stopPropagation();
     try { window.VivEnv.setScope(window.VivEnv.isCloud() ? 'local' : 'remote'); }
     catch (e) { /* VivEnv gone → no-op */ }
-  });
+  }
+  document.addEventListener('click', _onRunTargetClick);
 
+  // Where a Run goes is per workspace, but whether compose-api will take THIS composite's classes is per composite:
+  // for an inferred environment and a signed-in caller, ask once per composite and let the card say it up front.
+  window._compositePreflight = window._compositePreflight || {};
+  function _checkCompositeRunTargets(pf, BP) {
+    if (!pf || pf.ok !== true || pf.reason !== 'inferred' || pf.signed_in !== true) return;
+    document.querySelectorAll('.pcard-runtarget[data-role="runtarget"][data-composite]').forEach(function (b) {
+      var id = b.getAttribute('data-composite');
+      var asked = window._compositePreflightAsked || (window._compositePreflightAsked = {});
+      if (!id || (asked[id] && Date.now() - asked[id] < 60000)) return;   // the server keeps its answer as long
+      asked[id] = Date.now();
+      fetch(BP + '/api/remote-dispatch-preflight?composite=' + encodeURIComponent(id))
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; })
+        .then(function (own) {
+          // Only this composite's refusal replaces the workspace answer: any other ok:false body (compose-api briefly
+          // unreachable) is the workspace's, already on the badge, and must not stick to the card.
+          var refused = !!(own && own.ok === false && own.reason === 'not-in-environment' && own.composite === id);
+          if (refused) window._compositePreflight[id] = own; else delete window._compositePreflight[id];
+          _applyRunTargetBadges();
+        });
+    });
+  }
+  // The run-target chip (and its sign-in offer): ONE control wherever a Run is launched -- each composite card, and the
+  // study page's launch bar (study-detail.js) -- so every place shows the same target, from the same preflight, and
+  // reflects a change of it at once (viv:envchange re-applies every chip). `compositeId` (optional) lets the chip
+  // carry that composite's own answer (_checkCompositeRunTargets). Draw it, then call _refreshRunTargetBadges().
+  function _runTargetChipHtml(compositeId) {
+    return '<span class="pcard-runtarget" data-role="runtarget"' +
+        (compositeId ? ' data-composite="' + _esc(compositeId) + '"' : '') + ' title="checking where a Run will execute…" ' +
+        'style="display:inline-block;margin-left:8px;padding:1px 8px;border-radius:10px;font-size:11px;font-weight:600;' +
+        'background:#eef1f4;color:#8a97a4;vertical-align:middle">Runs: …</span>' +
+      '<a href="#" class="pcard-signin" data-role="signin" style="display:none;margin-left:6px;font-size:11px;' +
+        'font-weight:600;vertical-align:middle" title="Sign in to compose-api: your runs then go there as you">' +
+        'Sign in</a>';
+  }
+  window._runTargetChipHtml = _runTargetChipHtml;
+  // Where the chips say a Run goes ("local" | "deployment"), or null before the preflight has answered. A study
+  // launch sends it as `run_target`; the server resolves the target itself and refuses a launch whose target is no
+  // longer the one shown (lib/study_runs._refuse_another_target), never running it somewhere else.
+  // A Cloud scope chosen on the chip (VivEnv, where the page has it) is what the chip shows, so it is what a launch
+  // states (_computeRunTarget reads it first, too).
+  window._expectedRunTarget = function () {
+    try { if (window.VivEnv && window.VivEnv.isCloud()) return 'deployment'; } catch (e) { /* VivEnv gone */ }
+    var pf = window._lastRunTargetPreflight;
+    return pf && (pf.target === 'local' || pf.target === 'deployment') ? pf.target : null;
+  };
   var _runTargetScheduled = false;
+  // Re-fetch the preflight and re-apply every badge (compose-signin.js calls it once a sign-in finishes).
+  window._refreshRunTargetBadges = function () { window._compositePreflight = {}; window._compositePreflightAsked = {}; _scheduleRunTargetBadges(); };
   function _scheduleRunTargetBadges() {
     if (_runTargetScheduled) return;   // debounce: one fetch per render batch, not per card
     _runTargetScheduled = true;
@@ -1077,12 +1151,31 @@
       fetch(BP + '/api/remote-dispatch-preflight')
         .then(function (r) { return r.ok ? r.json() : null; })
         .catch(function () { return null; })
-        .then(_applyRunTargetBadges);
+        .then(function (pf) { _applyRunTargetBadges(pf); _checkCompositeRunTargets(pf, BP); });
     }, 0);
   }
 
-  function _renderCompositeCardFull(c) {
+  function _renderCompositeCardFull(c, opts) {
     _scheduleRunTargetBadges();
+    opts = opts || {};
+    // Full-WINDOW viewer (opt-in, used by the Registry detail): a thin full-height
+    // mount of the loom in ?view=full — the loom owns the top bar (identity +
+    // Share/JSON/Wiring/Code + Run) and the top tabs (Graph · Outputs · Wiring ·
+    // JSON), so the card draws NO header, summary, or collapse-bar. The build-warn
+    // + cloud-run chips stay (loom-embed + message handlers target them by role).
+    if (opts.fullWindow) {
+      var selFW = (window._registrySelected && window._registrySelected === c.id) ? ' reg-selected' : '';
+      return '<div class="registry-entry registry-entry-full pcard pcard-composite pcard-fullwindow' + selFW +
+          '" data-address="' + _esc(c.id) + '" data-kind="composite"' + _nprocAttr(c) + '>' +
+        '<span class="pcard-build-warn" data-role="build-warn" hidden style="display:none"></span>' +
+        '<div class="pcard-cloud-run" data-role="cloud-run" hidden></div>' +
+        '<div class="ccard-loom-embed pcard-loom pcard-loom-fullwindow" data-surface="fullwindow" ' +
+          'data-graph="open" data-id="' + _esc(c.id) + '">' +
+          '<div class="ccard-loom-frame"><p class="muted" style="padding:10px;font-size:0.85em">' +
+            'Resolving composite &amp; rendering the viewer…</p></div>' +
+        '</div>' +
+      '</div>';
+    }
     var params = (c.parameters && typeof c.parameters === 'object') ? c.parameters : {};
     // The raw config_schema (from the env worker) still carries each param's
     // _units even when the parameters mapping dropped it — read it as a fallback
@@ -1137,9 +1230,7 @@
             // "workspace" tag were removed as redundant/obvious here; the process count
             // now sits next to the param count in the meta line below.
             '<span class="loom-name">' + _esc(c.name) + '</span>' + roPill +
-            '<span class="pcard-runtarget" data-role="runtarget" title="checking where a Run will execute…" ' +
-              'style="display:inline-block;margin-left:8px;padding:1px 8px;border-radius:10px;font-size:11px;font-weight:600;' +
-              'background:#eef1f4;color:#8a97a4;vertical-align:middle">Runs: …</span>' +
+            _runTargetChipHtml(c.id) +
             '<code class="loom-addr">' + _esc(addr) + '</code>' +
             // Build-error warning chip (PR #1111 degrade). Hidden until a
             // composite-state fetch reports the shown wiring is stale/degraded
@@ -1157,6 +1248,9 @@
             _cardMaximizeBtn() +
             _cardPopoutBtn(c.id, 'composite') +
           '</div>' +
+          // "Commit and build" (static/compose-build.js): hidden unless the preflight says this workspace can
+          // build a commit for compose-api; filled by window.ComposeBuild.
+          '<div class="pcard-build" data-role="compose-build" style="display:none;padding:0 12px 4px"></div>' +
           // Thin restore strip — shown only while the header is collapsed
           // (pcard-hdr-hidden); click to bring the bar back.
           '<button class="pcard-hdr-restore" type="button" onclick="_toggleCardHeader(this)" title="Show the composite bar">▸ ' + _esc(c.name) + '</button>' +

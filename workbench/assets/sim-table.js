@@ -26,14 +26,38 @@
     });
   }
 
+  // One status vocabulary for a run. Producers spell the same state differently (compose-api: completed; the loom bar:
+  // complete; a cloud phase: dispatching; a cancelled run: canceled, stopped), and a chip that knew only four words
+  // drew every other spelling in grey. normalizeStatus maps a spelling to its canonical status; STATUS_META gives that
+  // status its label and colours, so the same state reads the same everywhere a chip is drawn.
+  var STATUS_META = {
+    completed: { label: "completed", bg: "#dcfce7", fg: "#166534" },
+    running:   { label: "running",   bg: "#dbeafe", fg: "#1e40af" },
+    queued:    { label: "queued",    bg: "#e0e7ff", fg: "#3730a3" },
+    failed:    { label: "failed",    bg: "#fee2e2", fg: "#991b1b" },
+    cancelled: { label: "cancelled", bg: "#fef3c7", fg: "#92400e" },
+    orphaned:  { label: "orphaned",  bg: "#e5e7eb", fg: "#374151" },
+  };
+  var STATUS_ALIASES = {
+    complete: "completed", done: "completed", succeeded: "completed", success: "completed", finished: "completed",
+    canceled: "cancelled", stopped: "cancelled", cancelling: "cancelled",
+    error: "failed", timeout: "failed", out_of_memory: "failed", oom: "failed", "dispatch-failed": "failed",
+    pending: "queued", submitted: "queued", created: "queued", dispatching: "queued",
+    started: "running", in_progress: "running",
+  };
+  function normalizeStatus(status) {
+    var k = String(status == null ? "" : status).trim().toLowerCase().replace(/[\s]+/g, "_");
+    return STATUS_ALIASES[k] || k;
+  }
+  function statusMeta(status) {
+    var k = normalizeStatus(status);
+    // An unknown status is shown as its producer wrote it, in grey, never as a known state.
+    return STATUS_META[k] || { label: String(status == null ? "" : status).trim() || "?", bg: "#e5e7eb", fg: "#374151" };
+  }
   function statusChip(status) {
-    var colors = {
-      completed: ["#dcfce7", "#166534"], running: ["#dbeafe", "#1e40af"],
-      failed: ["#fee2e2", "#991b1b"], orphaned: ["#e5e7eb", "#374151"],
-    };
-    var c = colors[status] || ["#e5e7eb", "#374151"];
-    return '<span style="background:' + c[0] + ";color:" + c[1] +
-      ';padding:2px 8px;border-radius:10px;font-size:12px;">' + esc(status || "?") + "</span>";
+    var m = statusMeta(status);
+    return '<span style="background:' + m.bg + ";color:" + m.fg +
+      ';padding:2px 8px;border-radius:10px;font-size:12px;">' + esc(m.label) + "</span>";
   }
 
   function emitterPill(t) {
@@ -116,6 +140,17 @@
     }
     return '<span title="' + esc(cid) + ' — not a registered composite. Every simulation must map to one registered composite." ' +
       'style="color:#b91c1c;font-size:12px;white-space:nowrap;">⚠ <code style="font-size:11px;color:inherit;">' + esc(short) + "</code></span>";
+  }
+
+  // Ran-by cell — the GitHub login of whoever launched the run (row.ran_by,
+  // from the runs_meta github_user column). Carries an html() accessor in
+  // STUDY_COLS so a workspace where no run recorded a user drops the column
+  // rather than showing a column of dashes.
+  function ranByCell(row) {
+    var u = row && row.ran_by;
+    if (!u) return '<span style="color:#9ca3af;">—</span>';
+    return '<span title="' + esc("Ran by " + u) +
+      '" style="font-size:12px;color:#374151;">' + esc(u) + "</span>";
   }
 
   // Source cell — the repo + commit the run launched from (source provenance,
@@ -203,6 +238,14 @@
   //     `_launchViewer`).
   //   - everything else (embed-explorer, embed-3d, deep-links): launch_url
   //     is already the concrete page to open — a plain new-tab link.
+  // A launcher tool's chip for one run (the study's Tools column and the Runs page's Actions menu): it carries the
+  // tool's id and name, so _onToolLaunchClick can open it in the tool's own panel as well as in a new tab.
+  function _toolLaunchButton(t) {
+    var label = esc(t.label || t.id || "Tool");
+    return '<button type="button" class="action-btn js-authoring tool-launch-btn" ' +
+      'data-launch-url="' + esc(t.launch_url || "") + '" data-tool-id="' + esc(t.id || "") + '" data-tool-label="' + label + '" ' +
+      'title="Open ' + label + ' for this run: in a panel here, or in a new tab">' + label + " &#8599;</button>";
+  }
   function toolsCell(row) {
     var tools = (row && row.matched_tools) || [];
     if (!tools.length) return "";
@@ -211,8 +254,7 @@
       var label = esc(t.label || t.id || "Tool");
       var url = t.launch_url || "";
       if (t.kind === "launcher") {
-        return '<button type="button" class="action-btn js-authoring tool-launch-btn" ' +
-          'data-launch-url="' + esc(url) + '" title="Launch ' + label + '">' + label + " &#8599;</button>";
+        return _toolLaunchButton(t);
       }
       // Direct deep-link (embed-explorer, embed-3d, static viewer page). It's
       // plain markup the base-path shim never sees, so prefix the workspace-root
@@ -228,15 +270,132 @@
   // works for both the global Sim-DB tbody and the per-study renderTable()
   // mount, and so it can stopPropagation before the row's own click-to-open
   // handler fires — same pattern as `_onRerunButtonClick` below.
+  //
+  // Where the workbench can dock a panel (VivViewerPanel, from plugin-loader.js), the chip first asks where to open
+  // it: "Open in panel" (the viewer's own dock panel, the one its rail entry opens) or "Open in new tab", as the
+  // rail's viewer picker does; the run is the row's, so there is no run list. Elsewhere it opens a new tab.
+  var _toolMenu = null;
+  // The workbench's viewer panels: this page's, or, for a study page the workbench shows in a frame (same origin),
+  // the workbench's around it, where the panel then opens. Null on a page with neither (a study opened on its own).
+  function _viewerPanels() {
+    var here = window.VivViewerPanel;
+    if (here && here.available && here.available()) return here;
+    try {
+      var up = window.parent !== window && window.parent.VivViewerPanel;
+      if (up && up.available && up.available()) return up;
+    } catch (e) { /* a cross-origin parent: none */ }
+    return null;
+  }
+  function _closeToolMenu() {
+    if (!_toolMenu) return;
+    if (_toolMenu.el.parentNode) _toolMenu.el.parentNode.removeChild(_toolMenu.el);
+    document.removeEventListener("mousedown", _toolMenu.onDoc, true);
+    document.removeEventListener("keydown", _toolMenu.onKey, true);
+    _toolMenu = null;
+  }
   function _onToolLaunchClick(e) {
     var btn = e.target.closest(".tool-launch-btn");
     if (!btn) return;
     e.stopPropagation();
     var url = btn.getAttribute("data-launch-url");
     if (!url) return;
+    if (!(_viewerPanels() && btn.getAttribute("data-tool-id"))) { _launchInTab(btn, url); return; }
+    var again = _toolMenu && _toolMenu.btn === btn;
+    _closeToolMenu();
+    if (again) return;                                  // a second click on the same chip closes its menu
+    var menu = document.createElement("div");
+    menu.className = "tool-open-menu";
+    menu.setAttribute("role", "menu");
+    menu.style.cssText = "position:fixed;z-index:10000;background:var(--panel-bg,#fff);border:1px solid #d1d5db;" +
+      "border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.14);padding:4px;display:flex;flex-direction:column;min-width:150px";
+    [["panel", "Open in panel"], ["tab", "Open in new tab"]].forEach(function (m) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "tool-open-menu-item";
+      b.setAttribute("role", "menuitem");
+      b.dataset.mode = m[0];
+      b.textContent = m[1];
+      b.style.cssText = "text-align:left;background:none;border:0;border-radius:6px;padding:6px 10px;font:inherit;font-size:12.5px;cursor:pointer";
+      b.addEventListener("mouseenter", function () { b.style.background = "rgba(0,0,0,.06)"; });
+      b.addEventListener("mouseleave", function () { b.style.background = "none"; });
+      b.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        _closeToolMenu();
+        if (m[0] === "tab") _launchInTab(btn, url);
+        else _launchInPanel(btn, url);
+      });
+      menu.appendChild(b);
+    });
+    document.body.appendChild(menu);
+    var r = btn.getBoundingClientRect(), mr = menu.getBoundingClientRect();
+    var vw = window.innerWidth || 1024, vh = window.innerHeight || 768;
+    menu.style.left = Math.round(Math.max(8, Math.min(r.left, vw - mr.width - 8))) + "px";
+    menu.style.top = Math.round(r.bottom + 4 + mr.height > vh - 8 ? Math.max(8, r.top - 4 - mr.height) : r.bottom + 4) + "px";
+    var onDoc = function (ev) { if (!menu.contains(ev.target) && ev.target !== btn && !btn.contains(ev.target)) _closeToolMenu(); };
+    var onKey = function (ev) { if (ev.key === "Escape") _closeToolMenu(); };
+    document.addEventListener("mousedown", onDoc, true);
+    document.addEventListener("keydown", onKey, true);
+    _toolMenu = { el: menu, btn: btn, onDoc: onDoc, onKey: onKey };
+  }
+
+  // Resolve the chip's launch url (which can start the viewer's server), then open it in the viewer's dock panel.
+  function _launchInPanel(btn, url) {
     var origLabel = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "…";
+    btn.textContent = "Opening…";
+    function _fail(msg) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+      if (typeof _showToast === "function") _showToast(msg, { danger: true }); else alert(msg);
+    }
+    fetch(url).then(function (r) {
+      return r.text().then(function (t) {
+        var d = {};
+        try { d = t ? JSON.parse(t) : {}; } catch (e2) { d = { error: "server returned " + r.status }; }
+        return { status: r.status, body: d };
+      });
+    }).then(function (res) {
+      var b = res.body || {};
+      if (!(res.status === 200 && b.url)) { _fail("Launch failed: " + (b.error || res.status)); return; }
+      btn.disabled = false;
+      btn.textContent = origLabel;
+      var viewer = { id: btn.getAttribute("data-tool-id"), title: btn.getAttribute("data-tool-label") || origLabel };
+      var u = b.url;
+      try { u = new URL(b.url, window.location.href).href; } catch (e3) { /* keep as given */ }
+      var VP = _viewerPanels();
+      if (!(VP && VP.open(viewer, u))) window.open(u, "_blank", "noopener");   // no dock after all: a tab
+    }).catch(function (err) { _fail("Launch failed: " + err); });
+  }
+
+  // Resolve the chip's launch url and open it in a new tab.
+  function _launchInTab(btn, url) {
+    var origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Opening…";   // the launch can start the viewer's server: say so
+    // Open the tab now, while the click allows it: the launch can take seconds (starting the
+    // viewer's server), and a window.open after that is dropped by the pop-up blocker, so the
+    // first click did nothing and only a second one opened. It is pointed at the viewer once
+    // the url is known, and closed if the launch fails.
+    var tab = null;
+    try { tab = window.open("", "_blank"); } catch (e1) { tab = null; }
+    if (tab && tab.document) {
+      try {
+        tab.document.title = "Opening " + origLabel + "…";
+        if (tab.document.body) {
+          tab.document.body.style.cssText = "font:14px -apple-system,system-ui,sans-serif;padding:28px;color:#555";
+          tab.document.body.textContent = "Opening " + origLabel + "…";
+        }
+      } catch (e1) { /* a placeholder only */ }
+    }
+    function _openResolved(u) {
+      if (tab && !tab.closed) {
+        try { tab.opener = null; } catch (e1) { /* ignore */ }
+        try { tab.location.href = new URL(u, window.location.href).href; } catch (e1) { tab.location.href = u; }
+      } else {
+        window.open(u, "_blank", "noopener");
+      }
+    }
+    function _closeTab() { if (tab && !tab.closed) { try { tab.close(); } catch (e1) { /* ignore */ } } }
     fetch(url).then(function (r) {
       return r.text().then(function (t) {
         var d = {};
@@ -248,14 +407,16 @@
       btn.disabled = false;
       btn.textContent = origLabel;
       var b = res.body || {};
-      if (res.status === 200 && b.url) window.open(b.url, "_blank", "noopener");
+      if (res.status === 200 && b.url) _openResolved(b.url);
       else {
+        _closeTab();
         var msg = "Launch failed: " + (b.error || res.status);
         if (typeof _showToast === "function") _showToast(msg, { danger: true }); else alert(msg);
       }
     }).catch(function (err) {
       btn.disabled = false;
       btn.textContent = origLabel;
+      _closeTab();
       var msg = "Launch failed: " + err;
       if (typeof _showToast === "function") _showToast(msg, { danger: true }); else alert(msg);
     });
@@ -376,6 +537,16 @@
         'title="Reproduce this run — replays its recorded manifest exactly, as a brand-new run">↻ Re-run simulation</button>' : "",
       "Replay this run's exact manifest");
 
+    // --- SHARE ---
+    // 🔓 Make public — a remote run whose backend lets its owner change who may read it (`visibility`: compose-api,
+    // where a signed-in person's runs are private to them by default). POST /api/remote-run-visibility; the
+    // delegated handler (_onMakePublicClick) reads the id from the <tr> and confirms first. Making it private again
+    // is the CLI's (`compose-api simulations visibility <id> private`); the route takes both.
+    add("SHARE", (isRemote && runHas("visibility") && !isSnapshot)
+      ? '<button type="button" class="action-btn js-authoring make-public-btn" ' +
+        'title="Let anyone read this run and its results on its backend">🔓 Make public</button>' : "",
+      "Let anyone read this run on its backend");
+
     return out;
   }
 
@@ -389,13 +560,29 @@
   // column stops wrapping into a crowded 7-button block. The menu is a native
   // <details> (no toggle JS); its <summary>/items are .action-btn, which the
   // row's click-to-open handler already ignores.
+  // The run's matched launcher tools (row.matched_tools, e.g. a package's Explorer)
+  // as VIEW entries of the global Runs page's Actions menu: that page folds the Tools
+  // column away, so this is where its rows reach them. Same button and delegated
+  // handler as toolsCell (_onToolLaunchClick). Kept out of _actionList so the
+  // per-study Simulations tab, which has its own Tools column, shows each once.
+  function _toolActions(row) {
+    var tools = (row && row.matched_tools) || [];
+    return tools.filter(function (t) { return t.kind === "launcher" && t.launch_url; }).map(function (t) {
+      return {
+        group: "VIEW",
+        html: _toolLaunchButton(t),
+        desc: "Open this run in " + (t.label || t.id || "this tool"),
+      };
+    });
+  }
+
   function _globalActions(row) {
-    var list = _actionList(row);
+    var list = _actionList(row).concat(_toolActions(row));
     if (!list.length) return '<span style="color:#9ca3af;">—</span>';
     // One "⌄ Actions" menu per row: ALL actions — including 📊 Viz (first in VIEW) —
     // live inside it, grouped VIEW / DOWNLOAD / RE-RUN with an inline description each.
     // (No standalone primary button pulled out front — one clean trigger per row.)
-    var GROUPS = [["VIEW", "View"], ["DOWNLOAD", "Download"], ["RERUN", "Re-run"]];
+    var GROUPS = [["VIEW", "View"], ["DOWNLOAD", "Download"], ["RERUN", "Re-run"], ["SHARE", "Share"]];
     var sections = GROUPS.map(function (g) {
       var items = list.filter(function (a) { return a.group === g[0]; });
       if (!items.length) return "";
@@ -561,13 +748,62 @@
 
   // Land a /viva/v1 run's results into its study (POST /api/remote-run-land {study, simulation_id: <run id>}),
   // then refresh so the landed run replaces its pending row. Same delegated, read-from-<tr> idiom as ⬇ Land.
-  function _landVivaRun(studySlug, vivaRunId, btn) {
+  // A run whose results are copied file by file (a parquet store, gigabytes) answers 202 with its progress until the
+  // copy is complete: the same request is sent again, and the button shows how far it is.
+  var LAND_AGAIN_MS = 1000;
+  // A thin bar after the button while a landing copies (the server's 202 carries files and bytes done); `p` null removes it.
+  function _landBar(btn, p) {
+    if (!btn || !btn.parentNode) return;
+    var bar = btn.parentNode.querySelector(".land-bar");
+    if (!p) { if (bar) bar.remove(); return; }
+    if (!window.CloudRunProgress) return;
+    var lp = window.CloudRunProgress.landing(p);
+    if (!bar) {
+      bar = document.createElement("span");
+      bar.className = "land-bar";
+      bar.setAttribute("role", "progressbar");
+      bar.style.cssText = "display:inline-block;width:90px;height:6px;margin-left:6px;border-radius:3px;" +
+        "background:#e5e7eb;overflow:hidden;vertical-align:middle";
+      bar.innerHTML = '<span style="display:block;height:100%;width:0;background:#2563eb;transition:width .4s"></span>';
+      btn.insertAdjacentElement("afterend", bar);
+    }
+    bar.firstChild.style.width = lp.pct + "%";
+    bar.setAttribute("aria-valuenow", String(lp.pct));
+    bar.title = (p.bytes || p.files) ? lp.text : "copying the results from the cluster";
+  }
+
+  // The time since the click, ticking every second beside the button: the server answers a landing request only after
+  // it has copied for ~20-30 s, so without this nothing on the page moves until the first answer. `on` false stops it.
+  function _landClock(btn, on) {
+    if (!btn) return;
+    if (!on && btn._landStop) { btn._landStop(); btn._landStop = null; }   // stopped even when a redraw detached the button
+    if (!btn.parentNode) return;
+    var clock = btn.parentNode.querySelector(".land-clock");
+    if (!on) {
+      if (clock) clock.remove();
+      return;
+    }
+    if (btn._landStop || !window.CloudRunProgress) return;
+    clock = document.createElement("span");
+    clock.className = "land-clock";
+    clock.style.cssText = "margin-left:6px;font-size:12px;color:#6b7280";
+    btn.insertAdjacentElement("afterend", clock);
+    btn._landStop = window.CloudRunProgress.tickElapsed(clock, 0);
+  }
+
+  function _landVivaRun(studySlug, vivaRunId, btn, label) {
     if (!studySlug || !vivaRunId) return;
-    var orig = btn ? btn.textContent : "";
-    if (btn) { btn.disabled = true; btn.textContent = "… landing"; btn.title = ""; }
+    var orig = label || (btn ? btn.textContent : "");
+    if (btn) {
+      btn.disabled = true; btn.textContent = "… landing"; btn.title = "";
+      _landClock(btn, true);
+      if (btn.parentNode && !btn.parentNode.querySelector(".land-bar")) _landBar(btn, {});   // the track is there from the click
+    }
     // Never a blocking dialog (this file has no toast to fall back on): success refreshes the table, where the
     // landed run replaces its pending row; a refusal stays on the button, with the reason as its tooltip.
     function _refused(reason) {
+      _landClock(btn, false);
+      _landBar(btn, null);
       if (btn) { btn.disabled = false; btn.textContent = "⚠ Not landed"; btn.title = reason; }
       if (window.console) console.warn("Land " + vivaRunId + ": " + reason);
     }
@@ -579,7 +815,21 @@
         .catch(function () { return { ok: r.ok, status: r.status, body: {} }; });
     }).then(function (res) {
       if (!res.ok) { _refused((res.body || {}).error || ("HTTP " + res.status)); return; }
-      if (btn) { btn.disabled = false; btn.textContent = orig || "⬇ Land results"; }
+      if (res.status === 202) {
+        var p = res.body || {};
+        if (btn) {
+          btn.textContent = "… " + ((p.bytes_done || 0) / 1e9).toFixed(1) + " of " +
+            ((p.bytes || 0) / 1e9).toFixed(1) + " GB";
+          btn.title = (p.files_done || 0) + " of " + (p.files || 0) + " files copied";
+          _landBar(btn, p);
+        }
+        setTimeout(function () { _landVivaRun(studySlug, vivaRunId, btn, orig); }, LAND_AGAIN_MS);
+        return;
+      }
+      _landClock(btn, false);
+      _landBar(btn, null);
+      if (btn) { btn.disabled = false; btn.textContent = orig || "⬇ Land results"; btn.title = ""; }
+      if (typeof window._clearCloudRunLine === "function") window._clearCloudRunLine();
       if (typeof window._initSimulations === "function") window._initSimulations(true);
       if (typeof window._loadStudySims === "function") window._loadStudySims(true);
     }).catch(function (err) { _refused("network error — " + err); });
@@ -595,6 +845,45 @@
     _landVivaRun(tr.getAttribute("data-study") || "", tr.getAttribute("data-remote-sim-id") || "", btn);
   }
   document.addEventListener("click", _onLandVivaClick, true);
+
+  // 🔓 Make public: the run's backend changes who may read it (POST /api/remote-run-visibility). Confirmed first,
+  // since it exposes the run, its files and the other runs of any comparison it is in; the server's error (not
+  // signed in, not the owner, 409 not-offered) is shown as it comes.
+  function _makePublic(simId, btn) {
+    if (simId == null || simId === "") return;
+    if (!window.confirm("Make run " + simId + " public? Anyone will be able to read it and its results, along " +
+                        "with the other runs of any comparison it is in.")) return;
+    var orig = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "… sharing"; }
+    fetch((window.__BASE_PATH__ || "") + "/api/remote-run-visibility", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ simulation_id: String(simId), visibility: "public" }, _rowWhere(btn))),
+    }).then(function (r) {
+      return r.json().then(function (j) { return { ok: r.ok, status: r.status, body: j }; })
+        .catch(function () { return { ok: r.ok, status: r.status, body: {} }; });
+    }).then(function (res) {
+      if (btn) { btn.disabled = false; btn.textContent = orig || "🔓 Make public"; }
+      if (!res.ok) { _toast("Could not make the run public: " + ((res.body || {}).error || res.status)); return; }
+      var changed = (res.body || {}).changed || [];
+      _toast("Run " + simId + " is public" + (changed.length > 1 ? " (with " + (changed.length - 1) +
+             " other run" + (changed.length > 2 ? "s" : "") + " of its comparisons)" : "") + ".");
+      if (typeof window._initSimulations === "function") window._initSimulations(true);
+      if (typeof window._loadStudySims === "function") window._loadStudySims(true);
+    }).catch(function (err) {
+      if (btn) { btn.disabled = false; btn.textContent = orig || "🔓 Make public"; }
+      _toast("Could not make the run public: network error — " + err);
+    });
+  }
+
+  function _onMakePublicClick(e) {
+    var btn = e.target.closest(".make-public-btn");
+    if (!btn) return;
+    e.stopPropagation();
+    var tr = btn.closest("tr[data-remote-sim-id]");
+    if (!tr) return;
+    _makePublic(tr.getAttribute("data-remote-sim-id") || "", btn);
+  }
+  document.addEventListener("click", _onMakePublicClick, true);
 
   function _onLandButtonClick(e) {
     var btn = e.target.closest(".land-remote-btn");
@@ -886,6 +1175,7 @@
       '">' + esc(runLabel) + "</code>", "overflow:hidden;");
     if (keep("composite")) cells += td(composite(row), "overflow:hidden;");
     if (keep("source")) cells += td(sourceCell(row), "overflow:hidden;");
+    if (keep("ranby")) cells += td(ranByCell(row), "overflow:hidden;");
     if (keep("config")) cells += td(config(row), "overflow:hidden;max-width:320px;");
     if (keep("location")) cells += td(location(row), "overflow:hidden;");
     if (keep("origin")) cells += td(originPill(row));
@@ -914,6 +1204,9 @@
     // Source (repo@commit) — carries an html() accessor so an all-"—" column
     // (a workspace with no resolvable checkout) is dropped like Location/Emitter.
     { label: "Source", key: "source", id: "source", html: function (row) { return sourceCell(row); } },
+    // Ran by (github login) — html() accessor so an all-"—" column (no run
+    // recorded a user) is dropped like Source/Location/Emitter.
+    { label: "Ran by", key: "ranby", id: "ranby", html: function (row) { return ranByCell(row); } },
     { label: "Config", key: "config", id: "config" },
     // `html` = the same render fn used for the cell. dropEmptyColumns() only
     // considers columns that carry one (see below) — Location/Emitter render
@@ -1098,10 +1391,11 @@
   }
 
   window.SimTable = {
-    esc: esc, statusChip: statusChip, emitterPill: emitterPill, originPill: originPill,
+    esc: esc, statusChip: statusChip, statusMeta: statusMeta, normalizeStatus: normalizeStatus, emitterPill: emitterPill, originPill: originPill,
     originLabel: originLabel, fmtTime: fmtTime, location: location, study: study,
-    investigation: investigation, composite: composite, sourceCell: sourceCell, toolsCell: toolsCell,
+    investigation: investigation, composite: composite, sourceCell: sourceCell, ranByCell: ranByCell, toolsCell: toolsCell,
     renderRow: renderRow, renderTable: renderTable, dropEmptyColumns: dropEmptyColumns,
     rowWhere: _rowWhere, whereQuery: _whereQuery, actionList: _actionList,
+    globalActions: _globalActions,
   };
 })();

@@ -97,7 +97,7 @@ _warnings.filterwarnings("ignore", category=UserWarning)
 _warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # --- standard process-bigraph protocol: register the workspace's Core ---
-from pbg_chaste.core import build_core
+from chaste-studies.core import build_core
 core = build_core()
 
 # --- imported from the repo this notebook was generated for ---

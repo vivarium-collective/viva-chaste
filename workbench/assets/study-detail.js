@@ -89,7 +89,17 @@
       headers: body ? {'Content-Type': 'application/json'} : {},
       body: body ? JSON.stringify(body) : null,
     }).then(function(r) {
-      return r.json().then(function(d) { return {status: r.status, body: d}; });
+      // A proxy, a server older than its JSON error handler, or an error after the response began answers in plain
+      // text. Keep the status and the text as the error, never a SyntaxError that reads as a network failure.
+      return r.text().then(function(t) {
+        var d;
+        if (!t) d = r.status >= 400 ? {error: 'HTTP ' + r.status} : {};
+        else {
+          try { d = JSON.parse(t); }
+          catch (e) { d = {error: t.trim().slice(0, 300) || ('HTTP ' + r.status)}; }
+        }
+        return {status: r.status, body: d};
+      });
     });
   }
 
@@ -133,16 +143,25 @@
       // the same readiness gaps as Audit, surfaced here at the top.
       if (window._renderAuditReadiness) window._renderAuditReadiness(window._study);
     }
+    if (kind === 'history') {
+      _loadStudyHistory(studyName());
+    }
     // Textareas measured 0 while their tab was hidden; re-fit the now-visible
     // panel's auto-grow boxes so they show all content without a scrollbar.
     if (window._autoGrowTextareas) window._autoGrowTextareas();
     // Tell the parent workspace which tab is open, so stepping to the prev/next
-    // study (rail arrows / graph nav) can re-open it on the SAME tab.
+    // study (rail arrows / graph nav) can re-open it on the SAME tab. Use '*' as
+    // the targetOrigin (not window.location.origin): on the vivaworkbench.org
+    // shared shell this study page is served from a DIFFERENT origin than its
+    // parent (e.g. iframe on vivarium-collective.github.io, parent on
+    // vivaworkbench.org), so a same-origin targetOrigin would silently drop the
+    // message and tab preservation would break cross-origin. The payload is only
+    // a tab name, so broadcasting it is harmless.
     try {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ _vwStudyTab: kind }, window.location.origin);
+        window.parent.postMessage({ _vwStudyTab: kind }, '*');
       }
-    } catch (e) { /* cross-origin / no parent — ignore */ }
+    } catch (e) { /* no parent — ignore */ }
   }
   window._setStudyTab = _setStudyTab;
 
@@ -664,7 +683,35 @@
       // measure can precede the final plot height. Forcing height:auto removes the
       // elasticity, so these re-measures CONVERGE instead of running away (the
       // reason the earlier one-shot version couldn't use a resizer).
+      // An IMAGE-ONLY panel (a native loom SVG / raster, rendered by
+      // study_native_gallery._normalize_panel as a single <img>) can be far
+      // taller than the window. Cap the image to a fraction of the viewport
+      // height — scaled DOWN, aspect preserved — so the whole figure fits in the
+      // window instead of forcing a long scroll. Scoped to single-<img> docs so
+      // Plotly/Vega panels keep their content-height fit (the branch below).
+      var ow = f.ownerDocument && f.ownerDocument.defaultView;
+      var onlyImg = null;
+      try {
+        if (d.querySelectorAll('img').length === 1
+            && !d.querySelector('svg,canvas,iframe,table,.plotly,.js-plotly-plot')) {
+          onlyImg = d.querySelector('img');
+        }
+      } catch (ei) { onlyImg = null; }
       var apply = function () {
+        if (onlyImg) {
+          var capPx = Math.round((ow && ow.innerHeight ? ow.innerHeight : 900) * 0.82);
+          onlyImg.style.maxWidth = '100%';
+          onlyImg.style.maxHeight = capPx + 'px';
+          onlyImg.style.height = 'auto';
+          onlyImg.style.width = 'auto';
+          onlyImg.style.display = 'block';
+          onlyImg.style.margin = '0 auto';
+          if (b) b.style.margin = '0';
+          if (e) e.style.overflow = 'hidden';
+          var ih = Math.ceil(onlyImg.getBoundingClientRect().height || 0);
+          if (ih > 0) f.style.height = ih + 'px';
+          return;
+        }
         var h = _measureFigureHeight(d, b, e);
         if (h > 0) f.style.height = h + 'px';
       };
@@ -679,6 +726,36 @@
   }
   window.__fitFigureFrame = _fitFigureFrame;
   var _FIGURE_IFRAME_ONLOAD = "window.__fitFigureFrame&&window.__fitFigureFrame(this)";
+
+  // Render the declared (study.yaml `visualizations:`) charts, optionally
+  // grouped under collapsible headers when entries carry a `group:` field
+  // (#1674). A study that uses no groups is byte-identical to the old flat
+  // list; charts without a group render flat (before any group sections),
+  // exactly as before. Groups appear in first-appearance order.
+  function _renderDeclaredCharts(declared) {
+    var anyGroup = declared.some(function (c) {
+      return c.group != null && String(c.group).trim() !== '';
+    });
+    if (!anyGroup) return declared.map(_renderChartCard).join('');
+    var ungrouped = [], order = [], buckets = {};
+    declared.forEach(function (c) {
+      var g = (c.group != null) ? String(c.group).trim() : '';
+      if (!g) { ungrouped.push(c); return; }
+      if (!buckets[g]) { buckets[g] = []; order.push(g); }
+      buckets[g].push(c);
+    });
+    var html = ungrouped.length ? ungrouped.map(_renderChartCard).join('') : '';
+    html += order.map(function (g) {
+      return '<details class="rawgroup viz-group" open style="margin:12px 0">' +
+        '<summary style="cursor:pointer;font-weight:600;padding:4px 0">' +
+        escapeHtmlForTests(g) +
+        ' <span class="muted" style="font-weight:400;font-size:0.85em">(' +
+        buckets[g].length + ')</span></summary>' +
+        '<div class="viz-group-body">' + buckets[g].map(_renderChartCard).join('') +
+        '</div></details>';
+    }).join('');
+    return html;
+  }
 
   function _renderChartCard(c) {
     // c.svg=inline svg; c.img=data-URI <img>; a declared threejs:/html: figure
@@ -761,7 +838,15 @@
   };
   window._vivStudyFiguresOpen = function (ev, slug) {
     if (ev && ev.stopPropagation) ev.stopPropagation(); _hideStudyExportMenu();
-    if (typeof window._setStudyTab === 'function') window._setStudyTab('visualize');
+    // Mirror the investigation "Figures → Open in browser": open a self-contained
+    // figure gallery in a NEW TAB (data:-URI figures live; the extracted gallery
+    // in a snapshot), rather than only flipping the in-page Visualizations tab.
+    var c = window.__DASH_CONFIG__ || {};
+    var base = c.basePath || '';
+    var url = (c.mode === 'snapshot')
+      ? base + '/figures/studies/' + encodeURIComponent(slug) + '/index.html'
+      : (window.__BASE_PATH__ || '') + '/api/study/' + encodeURIComponent(slug) + '/figures.html';
+    window.open(url, '_blank', 'noopener');
   };
 
   window._vivStudyFiguresFromCard = function (ev, slug) {
@@ -1041,23 +1126,17 @@
   function _autosizeNativeFrames(host) {
     var frames = host.querySelectorAll('iframe.figure-media-frame--native');
     Array.prototype.forEach.call(frames, function (ifr) {
-      function fit() {
-        try {
-          var doc = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
-          if (!doc || !doc.body) return;
-          var h = Math.max(doc.body.scrollHeight, doc.documentElement.scrollHeight);
-          if (h > 40) ifr.style.height = (h + 6) + 'px';
-        } catch (e) { /* cross-origin shouldn't happen for srcdoc */ }
-      }
+      // Reuse the ONE hardened fitter (_fitFigureFrame): one-shot measure, body
+      // margin zeroed, documentElement overflow hidden. The old per-frame fit here
+      // used `scrollHeight + 6` AND a ResizeObserver — the exact two things
+      // _fitFigureFrame was written to avoid: on an elastic (html,body{height:100%})
+      // Plotly figure, body.scrollHeight equals the iframe's own height, so each
+      // observer tick grew it by 6px forever (endless white space + a runaway
+      // scrollbar). Staggered one-shot re-measures still catch late lazy renders.
+      function fit() { if (window.__fitFigureFrame) window.__fitFigureFrame(ifr); }
       ifr.addEventListener('load', function () {
         fit();
         [150, 450, 1000, 2000].forEach(function (ms) { setTimeout(fit, ms); });
-        try {
-          var doc = ifr.contentDocument;
-          if (doc && doc.body && window.ResizeObserver) {
-            new ResizeObserver(fit).observe(doc.body);
-          }
-        } catch (e) { /* no-op */ }
       });
       // Already-complete (e.g. cached) frames never fire a fresh load event.
       try {
@@ -2343,6 +2422,7 @@
       var d = {}; try { d = t ? JSON.parse(t) : {}; } catch (e) { d = {}; }
       var rows = (DS && DS.simulationsFilter) ? DS.simulationsFilter(d.simulations || [], slug) : (d.simulations || []);
       window.SimTable.renderTable(mount, rows, { scope: 'study', onRowClick: _showRunDetail });
+      _resumePendingPolls(rows);
     }).catch(function () {
       window.SimTable.renderTable(mount, [], { scope: 'study' });
     });
@@ -2489,7 +2569,7 @@
         var stat = figs.filter(function(c) { return c.source === 'static'; });
         var html = '';
         if (declared.length) {
-          html += declared.map(_renderChartCard).join('');
+          html += _renderDeclaredCharts(declared);
         }
         if (stat.length) {
           if (declared.length) {
@@ -2723,6 +2803,249 @@
     });
   }
 
+  // ── Read-only study history (Project A) ───────────────────────────────────
+  // A git-commit-record view: the commits that touched this study's study.yaml +
+  // declared model, merged with its runs. Select a commit → its text + unified
+  // diff vs the previous commit; select a run → its outcome + a compare-to picker.
+  // No restore. Live reads the three /api/study/<slug>/{history,version,diff}
+  // routes; snapshot reads the baked payload (versions/diffs maps inline).
+  var _studyHistoryState = null;  // {payload, slug, commits:[entry...]}
+
+  function _shEsc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function _shRelTime(iso) {
+    try {
+      var then = new Date(iso).getTime();
+      var secs = Math.max(0, (Date.now() - then) / 1000);
+      var units = [[31536000, 'y'], [2592000, 'mo'], [86400, 'd'],
+                   [3600, 'h'], [60, 'm']];
+      for (var i = 0; i < units.length; i++) {
+        if (secs >= units[i][0]) return Math.floor(secs / units[i][0]) + units[i][1] + ' ago';
+      }
+      return 'just now';
+    } catch (e) { return iso || ''; }
+  }
+
+  // Minimal unified-diff renderer (no library): color added/removed/hunk lines.
+  function _shRenderDiff(diff) {
+    if (!diff) return '<div class="muted">No changes between these versions.</div>';
+    var lines = String(diff).split('\n').map(function (ln) {
+      var cls = '';
+      if (ln[0] === '+' && ln.slice(0, 3) !== '+++') cls = 'color:#1a7f37;background:#e6ffec;';
+      else if (ln[0] === '-' && ln.slice(0, 3) !== '---') cls = 'color:#cf222e;background:#ffebe9;';
+      else if (ln[0] === '@') cls = 'color:#8250df;';
+      else if (ln.slice(0, 4) === 'diff' || ln.slice(0, 3) === '+++' || ln.slice(0, 3) === '---') cls = 'color:#57606a;';
+      return '<div style="' + cls + 'white-space:pre;">' + _shEsc(ln) + '</div>';
+    });
+    return '<div class="study-history-diff" style="font-family:ui-monospace,monospace;font-size:12px;'
+      + 'border:1px solid var(--border,#e2e2e2);border-radius:6px;overflow:auto;max-height:50vh;">'
+      + lines.join('') + '</div>';
+  }
+
+  function _shPrevCommitSha(sha) {
+    var commits = (_studyHistoryState && _studyHistoryState.commits) || [];
+    for (var i = 0; i < commits.length; i++) {
+      if (commits[i].sha === sha) return (commits[i + 1] || {}).sha || null;  // newest-first
+    }
+    return null;
+  }
+
+  async function _shShowCommit(sha, path) {
+    var host = document.getElementById('study-history-detail');
+    if (!host) return;
+    var st = _studyHistoryState;
+    if (!st) return;
+    host.innerHTML = '<div class="muted">Loading version…</div>';
+    var prev = _shPrevCommitSha(sha);
+    var DS = window.DataSource;
+    var text = null, diff = null, notBaked = false;
+    if (DS.isOffline && DS.isOffline()) {
+      var versions = (st.payload && st.payload.versions) || {};
+      var diffs = (st.payload && st.payload.diffs) || {};
+      // The snapshot bakes study.yaml history only — a model-only change isn't
+      // in the versions map. Distinguish "not in this snapshot" from "absent".
+      notBaked = !Object.prototype.hasOwnProperty.call(versions, sha);
+      text = versions[sha];
+      diff = diffs[sha];
+    } else {
+      var vr = await DS.loadStudyVersion(st.slug, sha, path);
+      text = vr && vr.text;
+      if (prev) {
+        var dr = await DS.loadStudyDiff(st.slug, prev, sha, path);
+        diff = dr && dr.diff;
+      }
+    }
+    var head = '<h3 style="margin:0 0 6px;">' + _shEsc(path) + '</h3>'
+      + '<div class="muted" style="margin-bottom:10px;">commit <code>'
+      + _shEsc(String(sha).slice(0, 10)) + '</code>'
+      + (prev ? ' · diff vs previous commit' : ' · first commit (no previous)') + '</div>';
+    var body;
+    if (notBaked) {
+      body = '<div class="muted">This change isn\u2019t included in the published snapshot '
+        + '(only study.yaml history is baked). Open the interactive version to view it.</div>';
+    } else {
+      var diffHtml = prev ? ('<h4 style="margin:14px 0 6px;">Diff</h4>' + _shRenderDiff(diff)) : '';
+      var textHtml = '<h4 style="margin:14px 0 6px;">File at this version</h4>'
+        + '<pre style="white-space:pre;overflow:auto;max-height:50vh;border:1px solid var(--border,#e2e2e2);'
+        + 'border-radius:6px;padding:10px;font-size:12px;">'
+        + _shEsc(text == null ? '(file absent at this commit)' : text) + '</pre>';
+      body = diffHtml + textHtml;
+    }
+    host.innerHTML = head + body;
+  }
+
+  function _shShowRun(runId) {
+    var host = document.getElementById('study-history-detail');
+    var st = _studyHistoryState;
+    if (!host || !st) return;
+    var runs = (st.payload.entries || []).filter(function (e) { return e.kind === 'run'; });
+    var run = runs.filter(function (r) { return r.run_id === runId; })[0];
+    if (!run) { host.innerHTML = '<div class="muted">Run not found.</div>'; return; }
+    var cfg = run.config || {};
+    var rows = Object.keys(cfg).map(function (k) {
+      return '<tr><td style="padding:2px 10px 2px 0;"><code>' + _shEsc(k) + '</code></td><td>'
+        + _shEsc(typeof cfg[k] === 'object' ? JSON.stringify(cfg[k]) : cfg[k]) + '</td></tr>';
+    }).join('');
+    var others = runs.filter(function (r) { return r.run_id !== runId; });
+    var opts = others.map(function (r) {
+      return '<option value="' + _shEsc(r.run_id) + '">' + _shEsc(r.label || r.run_id)
+        + ' · ' + _shRelTime(r.timestamp) + '</option>';
+    }).join('');
+    var cmp = others.length
+      ? ('<h4 style="margin:14px 0 6px;">Compare parameters to another run</h4>'
+         + '<select id="study-history-cmp" data-run-id="' + _shEsc(runId) + '">'
+         + '<option value="">Choose a run…</option>' + opts + '</select>'
+         + '<div id="study-history-cmp-out" style="margin-top:10px;"></div>')
+      : '';
+    host.innerHTML =
+      '<h3 style="margin:0 0 6px;">Run ' + _shEsc(run.label || run.run_id) + '</h3>'
+      + '<div class="muted" style="margin-bottom:10px;">' + _shEsc(run.status || 'unknown')
+      + ' · ' + _shRelTime(run.timestamp)
+      + (run.orphan_run ? ' · <span title="No recorded commit backs this run">⚠ no matching commit</span>' : '')
+      + '</div>'
+      + (rows ? '<table style="font-size:13px;border-collapse:collapse;">' + rows + '</table>'
+              : '<div class="muted">No recorded parameters.</div>')
+      + cmp;
+    // Delegated change handler (not inline on*, same reason as the timeline).
+    var sel = document.getElementById('study-history-cmp');
+    if (sel) sel.addEventListener('change', function () {
+      _shCompareRuns(sel.dataset.runId, sel.value);
+    });
+  }
+
+  function _shRunById(id) {
+    var st = _studyHistoryState;
+    return ((st && st.payload.entries) || []).filter(
+      function (e) { return e.kind === 'run' && e.run_id === id; })[0];
+  }
+
+  function _shCompareRuns(aId, bId) {
+    var out = document.getElementById('study-history-cmp-out');
+    if (!out) return;
+    if (!bId) { out.innerHTML = ''; return; }
+    var a = _shRunById(aId), b = _shRunById(bId);
+    if (!a || !b) { out.innerHTML = '<div class="muted">Run not found.</div>'; return; }
+    var ca = a.config || {}, cb = b.config || {};
+    var keys = Object.keys(ca).concat(Object.keys(cb)).filter(
+      function (k, i, arr) { return arr.indexOf(k) === i; }).sort();
+    var rows = keys.map(function (k) {
+      var va = typeof ca[k] === 'object' ? JSON.stringify(ca[k]) : ca[k];
+      var vb = typeof cb[k] === 'object' ? JSON.stringify(cb[k]) : cb[k];
+      var same = String(va) === String(vb);
+      return '<tr style="' + (same ? '' : 'background:#fff8c5;') + '">'
+        + '<td style="padding:2px 10px 2px 0;"><code>' + _shEsc(k) + '</code></td>'
+        + '<td style="padding:2px 10px;">' + _shEsc(va == null ? '—' : va) + '</td>'
+        + '<td style="padding:2px 10px;">' + _shEsc(vb == null ? '—' : vb) + '</td></tr>';
+    }).join('');
+    out.innerHTML = '<table style="font-size:13px;border-collapse:collapse;">'
+      + '<tr><th style="text-align:left;">param</th><th style="text-align:left;">'
+      + _shEsc(a.label || aId) + '</th><th style="text-align:left;">'
+      + _shEsc(b.label || bId) + '</th></tr>' + rows + '</table>';
+  }
+  window._shCompareRuns = _shCompareRuns;
+
+  // Prefer study.yaml as the view target (always baked in snapshot); fall back
+  // to the first touched file for a commit that only changed the model.
+  function _shCommitViewPath(e) {
+    var t = (e && e.touched) || [];
+    for (var i = 0; i < t.length; i++) {
+      if (/study\.yaml$/.test(t[i])) return t[i];
+    }
+    return t[0] || '';
+  }
+
+  // Handlers are wired via delegated listeners on data-* attributes, NOT inline
+  // on* strings: an inline handler built from data runs after the browser
+  // entity-decodes the attribute, so escaping cannot protect it (a crafted sha /
+  // filename / run label could execute). data-* values are read as literal
+  // strings, so _shEsc on them is sufficient.
+  function _shTimelineRow(e) {
+    var isCommit = e.kind === 'commit';
+    var icon = isCommit ? '◆' : '▶';
+    var title = isCommit ? (e.subject || e.short)
+      : (e.label || e.run_id) + ' · ' + (e.status || '');
+    var sub = isCommit ? ('commit ' + (e.short || '')) : 'run';
+    var data = isCommit
+      ? ('data-kind="commit" data-sha="' + _shEsc(e.sha)
+         + '" data-path="' + _shEsc(_shCommitViewPath(e)) + '"')
+      : ('data-kind="run" data-run-id="' + _shEsc(e.run_id) + '"');
+    return '<button class="study-history-row" ' + data + ' '
+      + 'style="display:block;width:100%;text-align:left;border:0;background:none;cursor:pointer;'
+      + 'padding:8px 6px;border-bottom:1px solid var(--border,#f0f0f0);">'
+      + '<div style="font-weight:600;">' + icon + ' ' + _shEsc(title) + '</div>'
+      + '<div class="muted" style="font-size:12px;">' + _shEsc(sub)
+      + ' · ' + _shRelTime(e.timestamp) + '</div></button>';
+  }
+
+  async function _loadStudyHistory(slug) {
+    var timeline = document.getElementById('study-history-timeline');
+    if (!timeline || !slug) return;
+    timeline.innerHTML = '<div class="study-history-loading muted">Loading history…</div>';
+    var payload;
+    try {
+      payload = await window.DataSource.loadStudyHistory(slug);
+    } catch (e) { payload = null; }
+    if (!payload) {
+      timeline.innerHTML = '<div class="muted">History unavailable.</div>';
+      return;
+    }
+    var entries = payload.entries || [];
+    _studyHistoryState = {
+      payload: payload, slug: slug,
+      commits: entries.filter(function (e) { return e.kind === 'commit'; }),
+    };
+    if (!entries.length) {
+      timeline.innerHTML = '<div class="muted">No history yet'
+        + (payload.git_available ? '' : ' — this workspace is not a git repository')
+        + '.</div>';
+      return;
+    }
+    var note = payload.git_available ? ''
+      : '<div class="muted" style="font-size:12px;padding:6px;">No git history — showing runs only.</div>';
+    timeline.innerHTML = note + entries.map(_shTimelineRow).join('');
+    // Delegated click (bound once) — see _shTimelineRow on why not inline on*.
+    if (!timeline._shBound) {
+      timeline.addEventListener('click', function (ev) {
+        var row = ev.target.closest && ev.target.closest('.study-history-row');
+        if (!row) return;
+        if (row.dataset.kind === 'commit') _shShowCommit(row.dataset.sha, row.dataset.path || '');
+        else _shShowRun(row.dataset.runId);
+      });
+      timeline._shBound = true;
+    }
+    // Open the newest entry by default.
+    var first = entries[0];
+    if (first.kind === 'commit') _shShowCommit(first.sha, _shCommitViewPath(first));
+    else _shShowRun(first.run_id);
+  }
+  window._shShowCommit = _shShowCommit;
+  window._shShowRun = _shShowRun;
+  window._loadStudyHistory = _loadStudyHistory;
+
   function studyName() { return window._studyName; }
 
   // --- Variants & findings authoring (issue #1618, blocker B) ---
@@ -2759,10 +3082,22 @@
     var status = form.parentNode.querySelector('.study-intervention-add-status');
     var name = (form.name && form.name.value || '').trim();
     var description = (form.description && form.description.value || '').trim();
+    var variant = (form.variant && form.variant.value || '').trim();
+    var ovrRaw = (form.overrides && form.overrides.value || '').trim();
     if (!name) { if (status) status.textContent = 'Name required.'; return false; }
+    var overrides = null;
+    if (ovrRaw) {
+      try { overrides = JSON.parse(ovrRaw); }
+      catch (e) { if (status) status.textContent = 'Overrides must be valid JSON (e.g. {"k": 2}).'; return false; }
+      if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+        if (status) status.textContent = 'Overrides must be a JSON object.'; return false;
+      }
+    }
     if (status) status.textContent = 'Adding…';
-    api('POST', '/api/study-intervention-add',
-        {study: studyName(), name: name, description: description})
+    var body = {study: studyName(), name: name, description: description};
+    if (variant) body.variant = variant;
+    if (overrides) body.param_overrides = overrides;
+    api('POST', '/api/study-intervention-add', body)
       .then(function (r) {
         if (r.status === 200) { location.reload(); return; }
         if (status) status.textContent = 'Error: ' + (r.body && r.body.error || r.status);
@@ -2789,6 +3124,92 @@
     return false;
   }
   window._submitStudyFindingAdd = _submitStudyFindingAdd;
+
+  function _submitStudyBehaviorTestAdd(form) {
+    var status = form.parentNode.querySelector('.study-behavior-test-add-status');
+    var name = (form.name && form.name.value || '').trim();
+    var classification = (form.classification && form.classification.value || 'primary').trim();
+    var description = (form.description && form.description.value || '').trim();
+    if (!name) { if (status) status.textContent = 'Test name required.'; return false; }
+    if (status) status.textContent = 'Declaring…';
+    api('POST', '/api/study-behavior-test-add',
+        {study: studyName(), name: name, classification: classification, description: description})
+      .then(function (r) {
+        if (r.status === 200) { location.reload(); return; }
+        if (status) status.textContent = 'Error: ' + (r.body && r.body.error || r.status);
+      })
+      .catch(function (err) { if (status) status.textContent = 'Error: ' + (err.body && err.body.error || err.status); });
+    return false;
+  }
+  window._submitStudyBehaviorTestAdd = _submitStudyBehaviorTestAdd;
+
+  // Grading editor (#1618 grading follow-up): reveal the pass_if inputs the
+  // chosen operator needs, and write measure/pass_if onto a declared behavior
+  // test via /api/study-behavior-test-update. Once both are set, "Run tests"
+  // (/api/study-grade) grades it against the latest run with no re-simulation.
+  function _studyBtGradingToggle(sel) {
+    var form = sel.form || sel.closest('form');
+    if (!form) return true;
+    var op = sel.value;
+    var show = {
+      '<=': ['value'], '>=': ['value'],
+      'band': ['low', 'high'], 'tol': ['target', 'tolerance'],
+    }[op] || [];
+    ['value', 'low', 'high', 'target', 'tolerance'].forEach(function (f) {
+      var lab = form.querySelector('.study-bt-grading-f-' + f);
+      if (lab) lab.style.display = (show.indexOf(f) >= 0) ? '' : 'none';
+    });
+    return true;
+  }
+  window._studyBtGradingToggle = _studyBtGradingToggle;
+
+  function _submitStudyBehaviorTestGrading(form) {
+    var status = form.querySelector('.study-bt-grading-status');
+    var name = (form.getAttribute('data-name') || '').trim();
+    var measure = (form.measure && form.measure.value || '').trim();
+    var op = form.op && form.op.value;
+    var num = function (f) {
+      var el = form.querySelector('[name="' + f + '"]');
+      var v = el && el.value !== '' ? Number(el.value) : NaN;
+      return isFinite(v) ? v : null;
+    };
+    var pass_if = null;
+    if (op === '<=' || op === '>=') {
+      var v = num('value');
+      if (v !== null) pass_if = {operator: op, value: v};
+    } else if (op === 'band') {
+      var lo = num('low'), hi = num('high');
+      if (lo !== null && hi !== null) pass_if = {low: lo, high: hi};
+    } else if (op === 'tol') {
+      var t = num('target'), tol = num('tolerance');
+      if (t !== null && tol !== null) pass_if = {target: t, tolerance: tol};
+    }
+    if (!measure && !pass_if) {
+      if (status) status.textContent = 'Enter a measure and/or a complete pass_if.';
+      return false;
+    }
+    var body = {study: studyName(), name: name};
+    if (measure) body.measure = measure;
+    if (pass_if) body.pass_if = pass_if;
+    if (status) status.textContent = 'Saving…';
+    api('POST', '/api/study-behavior-test-update', body)
+      .then(function (r) {
+        if (r.status !== 200) {
+          if (status) status.textContent = 'Error: ' + (r.body && r.body.error || r.status);
+          return;
+        }
+        if (status) {
+          status.textContent = (r.body && r.body.graded)
+            ? 'Saved — click “Run tests” above to grade.'
+            : 'Saved (still needs both a measure and a pass_if to grade).';
+        }
+        if (typeof window._reloadStudyAndTests === 'function') window._reloadStudyAndTests();
+        else location.reload();
+      })
+      .catch(function (err) { if (status) status.textContent = 'Error: ' + (err.body && err.body.error || err.status); });
+    return false;
+  }
+  window._submitStudyBehaviorTestGrading = _submitStudyBehaviorTestGrading;
 
   // --- Analyses (Model tab) ---
   // Reuses /api/study-set-analyses (lib.metadata_mutations.set_investigation_analyses,
@@ -2918,6 +3339,52 @@
     }
   }
 
+  // Where this study's runs go: the composite card's run-target chip (composite-card.js _runTargetChipHtml), the
+  // same control, the same preflight and the same live updates as on every card, at the head of the launch bar,
+  // which a published snapshot hides. Every launch on this page then states that target (_withRunTarget); the
+  // server resolves the target itself and refuses a launch whose target changed since the chip was drawn.
+  // The switch itself (VivEnv: Local/Cloud, branch-source.js) and the sign-in flow (ComposeSignin) live in the
+  // dashboard page this study page is framed in (same origin): the chip here uses THOSE, so a choice made on any chip
+  // is the one choice, and the dashboard's viv:envchange re-applies this page's chip too. Opened on its own, the page
+  // has neither, and its chip shows where the server sends runs.
+  function _shareTheDashboardsSwitch(win) {
+    var parentWin;
+    try { parentWin = win.parent; if (!parentWin || parentWin === win || !parentWin.VivEnv) return false; }
+    catch (e) { return false; }   // a cross-origin frame: nothing to share
+    if (!win.VivEnv) win.VivEnv = parentWin.VivEnv;
+    if (!win.ComposeSignin && parentWin.ComposeSignin) win.ComposeSignin = parentWin.ComposeSignin;
+    parentWin.addEventListener('viv:envchange', function () {
+      try { win.dispatchEvent(new Event('viv:envchange')); } catch (e) { /* older browsers */ }
+    });
+    return true;
+  }
+  (function _mountRunTargetChip() {
+    var host = document.getElementById('sim-run-actions');
+    if (!host || _isSnapshot() || typeof window._runTargetChipHtml !== 'function') return;
+    _shareTheDashboardsSwitch(window);
+    var chip = document.createElement('span');
+    chip.id = 'study-run-target';
+    chip.innerHTML = window._runTargetChipHtml(host.getAttribute('data-composite') || '');
+    host.insertBefore(chip, host.firstChild);
+    // "Commit and build" (compose-build.js), the same component as on the composite card, on a line of its own under
+    // the chip; its Run remotely button is left to this page's own run bar (data-no-run). Hidden until the readiness
+    // check says this workspace can build a commit.
+    if (window.ComposeBuild) {
+      var build = document.createElement('div');
+      build.setAttribute('data-role', 'compose-build');
+      build.setAttribute('data-no-run', '1');
+      build.id = 'study-compose-build';
+      build.style.cssText = 'display:none;flex:1 1 100%;min-width:0';
+      host.insertBefore(build, chip.nextSibling);
+    }
+    if (typeof window._refreshRunTargetBadges === 'function') window._refreshRunTargetBadges();
+  })();
+  function _withRunTarget(body) {
+    var t = typeof window._expectedRunTarget === 'function' ? window._expectedRunTarget() : null;
+    if (t) body.run_target = t;
+    return body;
+  }
+
   function _dispatchCurrentSpecBaseline() {
     // The launch plugin answers first (it may dispatch remotely); null means
     // "not mine" and the study runs on the local engine as before.
@@ -2930,7 +3397,17 @@
       // suppress native dialogs silently cancel the run otherwise.
       return _confirmModal("Run this study's CURRENT baseline spec as a new run?").then(function (ok) {
         if (!ok) return _CANCELLED;
-        return api('POST', '/api/study-run-baseline', { study: studyName() });
+        // Run-length control (#1618): a positive integer in the steps field sets
+        // the run length; blank/invalid omits it so the backend resolves the
+        // study/workspace default (run_study_baseline honors body.steps).
+        var body = { study: studyName() };
+        var stepsEl = document.getElementById('study-run-steps');
+        var sv = stepsEl && (stepsEl.value || '').trim();
+        if (sv) {
+          var n = parseInt(sv, 10);
+          if (isFinite(n) && n > 0) body.steps = n;
+        }
+        return api('POST', '/api/study-run-baseline', _withRunTarget(body));
       });
     });
   }
@@ -3041,7 +3518,10 @@
   // Target.Timeout on long-lived connections (viva-api/CLAUDE.md Pitfall 4),
   // and a campaign runs minutes-to-hours, so nobody needs sub-second push.
   var CHAIN_PROGRESS_POLL_MS = 8000;
-  var _chainProgressTimer = null;
+  var _chainProgressTimers = {};   // run id -> the timeout of its next poll (several runs may be pending at once)
+  var _chainProgressOwner = null;  // the run the status line under the run bar speaks for (the other pending runs
+                                   // only update their Runs-table rows)
+  var _lastSimRows = [];           // the rows the Runs table last drew, to find pending Cloud runs after a reload
 
   // Task 4.1: set to the run_id/simulation_id of a Tests-tab-initiated
   // baseline dispatch (runStudyTests' no_run branch) right after that
@@ -3057,6 +3537,7 @@
   // replacing innerHTML wholesale), so CSS transitions actually animate the
   // fill instead of popping between polls.
   var _chainProgressStart = null;
+  var _chainProgressStartRun = null;   // the run `_chainProgressStart` belongs to (the click that launched it)
 
   // Whether THIS workspace has a remote compute backend
   // configured. A local-only workspace (a bench process-bigraph workspace) has
@@ -3074,9 +3555,9 @@
       if (!host) return null;
       el = document.createElement('div');
       el.id = 'study-chain-progress';
-      el.style.cssText = 'margin-top:8px; font:12px/1.5 system-ui,-apple-system,sans-serif';
+      el.style.cssText = 'flex:0 0 100%; min-width:0; margin-top:8px; font:12px/1.5 system-ui,-apple-system,sans-serif';
       el.innerHTML =
-        '<div class="chain-progress-track" style="position:relative;height:8px;border-radius:4px;'
+        '<div class="chain-progress-track" style="position:relative;max-width:640px;height:8px;border-radius:4px;'
           + 'overflow:hidden;background:var(--surface-2,#eef0f3);border:1px solid var(--border,#e2e6eb)">'
           + '<div class="chain-progress-seg-done" style="position:absolute;left:0;top:0;bottom:0;width:0%;'
             + 'background:linear-gradient(90deg,var(--accent,#3a8),var(--accent2,#7c3aed));'
@@ -3092,7 +3573,9 @@
         var kf = document.createElement('style');
         kf.id = 'chain-progress-pulse-kf';
         kf.textContent = '@keyframes chain-progress-pulse {'
-          + '0%,100%{opacity:0.25} 50%{opacity:0.55}}';
+          + '0%,100%{opacity:0.25} 50%{opacity:0.55}}'
+          + '@keyframes cloud-run-step-pulse {0%,100%{box-shadow:0 0 0 0 rgba(37,99,235,0.45)} 50%{box-shadow:0 0 0 4px rgba(37,99,235,0)}}'
+          + '.cloud-run-step-live{animation:cloud-run-step-pulse 1.8s ease-in-out infinite}';
         document.head.appendChild(kf);
       }
       host.insertBefore(el, btn.nextSibling);
@@ -3139,9 +3622,135 @@
     return h > 0 ? (h + 'h ' + m + 'm') : (m > 0 ? (m + 'm ' + sec + 's') : (sec + 's'));
   }
 
+  // A Cloud (compose-api) run: one job, no seeds. Its bar counts generations from the run's own events and says so
+  // when it is only an estimate (static/cloud-run-progress.js); the finished line offers Land results.
+  // The status line under the run bar goes once the run's results are landed (the table then shows the landed run).
+  window._clearCloudRunLine = function () {
+    var el = document.getElementById('study-chain-progress');
+    if (el) el.style.display = 'none';
+    _stopCloudTick();
+    _chainProgressOwner = null;
+  };
+
+  function _isCloudRunBody(d) {
+    return !!(window.CloudRunProgress && d && d.backend === 'compose-api' && d.seeds_total == null &&
+              ['queued', 'running', 'done', 'failed'].indexOf(d.phase) >= 0);
+  }
+
+  // When a Cloud run was sent, in this browser's clock: from this page's own click, else from the placeholder row's
+  // started_at (written by the server when it dispatched; the same machine's clock when the workbench runs locally).
+  function _waitingSince(runId) {
+    if (_chainProgressStartRun === runId && _chainProgressStart) return _chainProgressStart;   // this run's own click
+    var id = 'remote-pending-' + runId;
+    for (var i = 0; i < _lastSimRows.length; i++) {
+      var r = _lastSimRows[i];
+      if (r && r.run_id === id && typeof r.started_at === 'number') return r.started_at * 1000;
+    }
+    return null;
+  }
+
+  var _cloudTick = null;   // stops the once-a-second timer that keeps a running Cloud run's elapsed time moving between polls
+
+  function _stopCloudTick() {
+    if (_cloudTick) { _cloudTick(); _cloudTick = null; }
+  }
+
+  var _STEP_STYLE = {
+    done: 'background:#dcfce7;color:#166534;border-color:#86efac',
+    'current-done': 'background:#16a34a;color:#fff;border-color:#16a34a',
+    current: 'background:#dbeafe;color:#1e40af;border-color:#2563eb;font-weight:600',
+    failed: 'background:#fee2e2;color:#991b1b;border-color:#f87171;font-weight:600',
+    todo: 'background:#f3f4f6;color:#6b7280;border-color:#e5e7eb'
+  };
+
+  function _stepsHtml(steps) {
+    var e = escapeHtmlForTests;
+    return steps.map(function (st) {
+      var mark = st.state === 'done' || st.state === 'current-done' ? '✓ ' : st.state === 'current' ? '● ' : st.state === 'failed' ? '✕ ' : '';
+      var dot = st.state === 'current' ? ' class="cloud-run-step-live"' : '';
+      return '<span' + dot + ' style="display:inline-block;padding:3px 10px;border:1px solid;border-radius:12px;font-size:12px;white-space:nowrap;'
+        + (_STEP_STYLE[st.state] || _STEP_STYLE.todo) + '">' + mark + e(st.text) + '</span>';
+    }).join('<span style="color:#9ca3af;margin:0 4px">›</span>');
+  }
+
+  // A Cloud run: labelled steps (one per generation, saving, finished), the elapsed time ticking every second, and a
+  // count of the updates the run has sent. No bar: a percentage cannot be known from what compose-api reports.
+  function _renderCloudRun(d, runId) {
+    var el = _chainProgressEl();
+    if (!el) return;
+    var CRP = window.CloudRunProgress, e = escapeHtmlForTests;
+    var track = el.querySelector('.chain-progress-track');
+    var label = el.querySelector('.chain-progress-label');
+    var m = CRP.model(d);
+    el.style.display = '';
+    track.style.display = 'none';
+    var stepsEl = el.querySelector('.cloud-run-steps');
+    if (!stepsEl) {
+      stepsEl = document.createElement('div');
+      stepsEl.className = 'cloud-run-steps';
+      stepsEl.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:2px;margin-top:2px';
+      el.insertBefore(stepsEl, label);
+    }
+    stepsEl.style.display = '';
+    stepsEl.innerHTML = _stepsHtml(m.steps);
+    var actions = '';
+    if (m.finished) {
+      actions = ' <button type="button" class="btn-mini study-land-run-btn">⬇ Land results</button>';
+    } else if (!m.failed && !d.terminal) {
+      actions = ' <button type="button" class="btn-mini study-stop-campaign-btn">■ Stop</button>';
+    }
+    _stopCloudTick();
+    var waitStart = m.waiting ? _waitingSince(runId) : null;
+    if (waitStart != null) {
+      // accepted by compose-api, no event from the job yet: the time since the click is the one thing that moves
+      label.innerHTML = e(m.label) + ' · waiting <b class="cloud-run-elapsed"></b>' + actions;
+      _cloudTick = CRP.tickElapsed(label.querySelector('.cloud-run-elapsed'), Math.max(0, (Date.now() - waitStart) / 1000));
+    } else if (m.elapsedS != null) {
+      label.innerHTML = e(m.statusText) + ' · elapsed <b class="cloud-run-elapsed"></b>'
+        + (m.updates ? ' · ' + m.updates + ' update' + (m.updates === 1 ? '' : 's') + ' received from the run' : '') + actions;
+      _cloudTick = CRP.tickElapsed(label.querySelector('.cloud-run-elapsed'), m.elapsedS);
+    } else {
+      label.innerHTML = e(m.label) + actions;
+    }
+    var sb = el.querySelector('.study-stop-campaign-btn');
+    if (sb) sb.onclick = function () { _stopCampaign(d.simulation_id || runId, sb); };
+    var lb = el.querySelector('.study-land-run-btn');
+    if (lb) lb.onclick = function () {
+      if (typeof window._landVivaRun === 'function') window._landVivaRun(studyName() || '', runId, lb);
+    };
+  }
+
+  // Keep a pending Cloud run's Runs-table row in step with the run: the row is a placeholder the server cannot
+  // refresh without a network call per listing, so the page's poll sets its chip.
+  function _followRunInTable(d) {
+    if (!_isCloudRunBody(d) || !window.SimTable) return;
+    window.CloudRunProgress.patchRow(document, d.run_id || d.simulation_id, window.CloudRunProgress.model(d),
+                                     window.SimTable.statusMeta);
+  }
+
+  // After the table is (re)drawn: every pending Cloud run it shows gets polled, so a reload (or another tab's run)
+  // still says what each run is doing, not "running" for ever.
+  function _resumePendingPolls(rows) {
+    _lastSimRows = rows || [];
+    if (!_remoteConfigured || !window.CloudRunProgress) return;
+    window.CloudRunProgress.pendingRunIds(_lastSimRows).forEach(function (id) {
+      if (_chainProgressPolling[id]) return;
+      var last = _chainProgressLast[id];
+      if (last && last.terminal && !(last.detail && last.detail.settled === false)) _followRunInTable(last);  // known: no call
+      else _pollChainProgress(id);
+    });
+  }
+  var _chainProgressPolling = {};
+  var _chainProgressLast = {};     // run id -> its last progress body: a redrawn table re-takes its chips from these
+  var _chainUnsettled = {};        // run id -> polls spent waiting for a finished run's last events
+  var CHAIN_UNSETTLED_POLLS = 6;
+
   function _renderChainProgress(d) {
     var el = _chainProgressEl();
     if (!el) return;
+    _stopCloudTick();
+    var stepsEl = el.querySelector('.cloud-run-steps');
+    if (stepsEl) stepsEl.style.display = 'none';
     var track = el.querySelector('.chain-progress-track');
     var label = el.querySelector('.chain-progress-label');
     if (!d || d.phase === 'not_a_campaign' || d.phase === 'not_found') {
@@ -3200,7 +3809,11 @@
     // so never poll /api/remote-run-chain-progress (it would surface a spurious
     // "remote backend unreachable"). Local runs track progress via the Runs tab refresh.
     if (!_remoteConfigured) return;
-    if (_chainProgressTimer) { clearTimeout(_chainProgressTimer); _chainProgressTimer = null; }
+    if (_chainProgressTimers[runId]) { clearTimeout(_chainProgressTimers[runId]); delete _chainProgressTimers[runId]; }
+    _chainProgressPolling[runId] = true;
+    var again = function () {
+      _chainProgressTimers[runId] = setTimeout(function () { _pollChainProgress(runId); }, CHAIN_PROGRESS_POLL_MS);
+    };
     // Opaque run ids: every run is asked for by run_id, whatever its form (an SMS integer, a
     // /viva/v1 or compose-api string). The server reads run_id and simulation_id alike and the
     // run's record picks the backend -- the id's form decides nothing here.
@@ -3208,11 +3821,25 @@
         '&study=' + encodeURIComponent(studyName() || ''))
       .then(function (res) {
         var d = res.body || {};
-        _renderChainProgress(d);
-        if (!d.terminal && d.phase !== 'not_a_campaign' && d.phase !== 'not_found') {
-          _chainProgressTimer = setTimeout(function () { _pollChainProgress(runId); }, CHAIN_PROGRESS_POLL_MS);
+        // The status line speaks for the run this page launched, else for the first run seen still going or finished
+        // and waiting to be landed (a reload must still offer Land results). Never for an old failed placeholder.
+        if (_chainProgressOwner == null && _isCloudRunBody(d) && (!d.terminal || d.phase === 'done')) _chainProgressOwner = runId;
+        if (_chainProgressOwner === runId) {
+          if (_isCloudRunBody(d)) _renderCloudRun(d, runId); else _renderChainProgress(d);
+        }
+        _chainProgressLast[runId] = d;
+        _followRunInTable(d);
+        var live = !d.terminal && d.phase !== 'not_a_campaign' && d.phase !== 'not_found';
+        // A finished run whose last events have not been ingested yet (detail.settled === false) is asked again a few
+        // times, so its generation count and elapsed are not frozen from a half-written record.
+        var unsettled = d.terminal && d.detail && d.detail.settled === false &&
+                        (_chainUnsettled[runId] = (_chainUnsettled[runId] || 0) + 1) <= CHAIN_UNSETTLED_POLLS;
+        if (live || unsettled) {
+          again();
           return;
         }
+        delete _chainProgressPolling[runId];
+        if (_chainProgressOwner === runId) _chainProgressOwner = null;
         // Polling has stopped (real completion, or nothing trackable e.g. a
         // local-engine run with no AWS chain). Only a genuine terminal
         // completion (d.terminal) of THIS SAME run (matched by id) warrants
@@ -3228,12 +3855,15 @@
         }
       })
       .catch(function () {
-        // Transient network hiccup -- keep polling, don't give up on one miss.
-        _chainProgressTimer = setTimeout(function () { _pollChainProgress(runId); }, CHAIN_PROGRESS_POLL_MS);
+        // Transient network hiccup -- keep polling, don't give up on one miss. The elapsed clock stops: it would
+        // otherwise tick on as if the run were heard from.
+        if (_chainProgressOwner === runId) _stopCloudTick();
+        again();
       });
   }
 
   bindAll('#study-run-current-spec', function(btn) {
+    var clickedAt = Date.now();
     var orig = btn.textContent;
     btn.disabled = true;
     btn.textContent = '… running';
@@ -3247,7 +3877,7 @@
           var msg = 'Run launched' + (runId ? ' — new run ' + runId : '');
           if (typeof _showToast === 'function') _showToast(msg); else alert(msg);
           if (typeof _loadStudySims === 'function') _loadStudySims(true);
-          if (runId) { _chainProgressStart = Date.now(); _pollChainProgress(runId); }
+          if (runId) { _chainProgressStart = clickedAt; _chainProgressStartRun = String(runId); if (_remoteConfigured) _chainProgressOwner = runId; _pollChainProgress(runId); }
         } else {
           alert('Run failed: ' + (res.body && res.body.error || res.status));
         }
@@ -3271,6 +3901,7 @@
       .then(function (r) {
         _remoteConfigured = !!(r && r.status === 200 && r.body && r.body.configured);
         if (_remoteConfigured && _smsLaunch) _smsLaunch.setRemoteConfigured(true);
+        if (_remoteConfigured) _resumePendingPolls(_lastSimRows);
       })
       .catch(function () { _remoteConfigured = false; });
   })();
@@ -3361,13 +3992,15 @@
   (function _wireStudyNav() {
     var nav = document.getElementById('study-nav');
     if (!nav) return;
-    // When shown EMBEDDED inside the investigation view (in an iframe), the
-    // graph bar owns study navigation (its own ←/⇄/→ drives this iframe), so the
-    // in-header navigator is redundant — hide it. On the STANDALONE study page
-    // (window.parent === window) there is no graph bar, so keep it.
-    var _embedded = false;
-    try { _embedded = window.parent && window.parent !== window; } catch (e) { _embedded = false; }
-    if (_embedded) { nav.style.display = 'none'; return; }
+    // Hide the in-header navigator ONLY in the INLINE investigation porthole
+    // (#ws-study-frame), where the graph bar owns study navigation (its own
+    // ←/⇄/→ drives this iframe). In the dock Study window (#viv-study-frame) and
+    // on the standalone page there is no graph bar, so SHOW it. In the dock window
+    // with the titlebar up, CSS (.dock-embedded.dock-titlebar-up #study-nav) hides
+    // this copy so the promoted titlebar prev/next is the one shown — no double nav.
+    var _frameId = '';
+    try { if (window.frameElement) _frameId = window.frameElement.id || ''; } catch (e) { _frameId = ''; }
+    if (_frameId === 'ws-study-frame') { nav.style.display = 'none'; return; }
     var prevBtn = document.getElementById('study-prev');
     var nextBtn = document.getElementById('study-next');
     var jumpBtn = document.getElementById('study-jump-btn');
@@ -3464,6 +4097,15 @@
     function _place() {
       var r = btn.getBoundingClientRect();
       menu.style.position = 'fixed';
+      // When the in-page Shortcuts button is hidden (single-panel dock: the actions
+      // live UP in the dock title bar, and the parent proxies this button's click),
+      // its rect collapses to 0 — fall back to the top-right of the study viewport.
+      if (r.width === 0 && r.height === 0) {
+        menu.style.top = '8px';
+        menu.style.left = 'auto';
+        menu.style.right = '12px';
+        return;
+      }
       menu.style.top = (r.bottom + 4) + 'px';
       menu.style.left = 'auto';
       menu.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
@@ -3554,9 +4196,19 @@
     btn.disabled = true;
     var prev = btn.textContent;
     btn.textContent = 'Running…';
-    api('POST', '/api/study-run-variant', {study: studyName(), variant: variant})
+    api('POST', '/api/study-run-variant', _withRunTarget({study: studyName(), variant: variant}))
       .then(function (r) {
         if (r.status === 200) { location.reload(); return; }
+        if (r.status === 202) {
+          // Sent to the remote backend: it is tracked (and landed) from the Runs table, as a baseline's is.
+          btn.disabled = false; btn.textContent = prev;
+          var id = r.body && (r.body.run_id || r.body.simulation_id);
+          var warn = r.body && [r.body.warning, r.body.manifest_warning].filter(Boolean).join(' ');
+          var msg = 'Variant sent to the remote backend' + (id ? ' — run ' + id : '') + (warn ? '. ' + warn : '');
+          if (typeof _showToast === 'function') _showToast(msg);
+          if (typeof _loadStudySims === 'function') _loadStudySims(true);
+          return;
+        }
         btn.disabled = false; btn.textContent = prev;
         alert('Error: ' + (r.body && r.body.error || r.status));
       })
@@ -3578,6 +4230,15 @@
     var name = btn.dataset.name;
     if (!confirm('Delete intervention “' + name + '”?')) return;
     api('POST', '/api/study-intervention-delete', {study: studyName(), name: name})
+      .then(function (r) {
+        if (r.status === 200) location.reload();
+        else alert('Error: ' + (r.body && r.body.error || r.status));
+      });
+  });
+  bindAll('.study-behavior-test-del', function(btn) {
+    var name = btn.dataset.name;
+    if (!confirm('Delete behavior test “' + name + '”? (its grading, if any, is removed too)')) return;
+    api('POST', '/api/study-behavior-test-delete', {study: studyName(), name: name})
       .then(function (r) {
         if (r.status === 200) location.reload();
         else alert('Error: ' + (r.body && r.body.error || r.status));
@@ -3924,6 +4585,31 @@
       + '</div></li>';
   }
 
+  // Uniform per-section explainer for the Audit tab: one line of "what this means"
+  // and one of "what you can do about it", so every section reads the same and a
+  // reviewer never has to guess what a check is for. (workbench feedback)
+  var _AUDIT_EXPLAIN = {
+    readiness: ['Deterministic file-completeness checks a reviewer relies on.',
+      'Each gap names a field to fix — expand below, or “Copy for agent”.'],
+    sufficiency: ['Whether the test set is itself rigorous enough to discriminate — not just that it passed.',
+      'Address any gap or warning to strengthen the tests before you lock them.'],
+    quality: ['A rubric scoring scientific rigor: controls, replication, falsifiability, alternatives.',
+      'A conditional-pass or gap says what is missing — add the control, replicate, or exclude an alternative.'],
+    reproducibility: ['Whether the recorded result can be regenerated from the study’s own artifacts.',
+      'Close any level that is unavailable or failed to make the result reproducible.'],
+    gates: ['The pre-registered acceptance tests, code-graded against the recorded run.',
+      'Run the tests, or fix the model or thresholds for any that fail.'],
+    sourcing: ['Where the model came from (reuse vs build) and its provenance.',
+      'Prefer reusing an existing module; justify building a new one.']
+  };
+  function _auditExplain(key) {
+    var x = _AUDIT_EXPLAIN[key];
+    if (!x) return '';
+    return '<div class="audit-explain" style="font-size:0.84em;color:var(--text-muted, #64748b);'
+      + 'margin:3px 0 8px;line-height:1.45">' + x[0]
+      + ' <span style="opacity:0.85">→ ' + x[1] + '</span></div>';
+  }
+
   // Returns {state, html} for the #check-group-quality mount's INNER content
   // (the mount div itself keeps its id/class; only its contents are replaced).
   function _qualityCheckGroupHtml(rigor) {
@@ -3936,7 +4622,8 @@
       var reason = (rigor && rigor.reason) || 'could not be computed';
       return {
         state: 'unavailable',
-        html: header + '</div><p class="empty-message">unavailable(' + e(reason) + ')</p>'
+        html: header + '</div>' + _auditExplain('quality')
+          + '<p class="empty-message">unavailable(' + e(reason) + ')</p>'
       };
     }
     var dims = (rigor && rigor.dimensions) || [];
@@ -3958,8 +4645,14 @@
     }
     return {
       state: 'ready',
-      html: header + '<ul class="quality-check-list" style="list-style:none;padding-left:0;margin:8px 0 0 0">'
-        + dims.map(_renderQualityDimension).join('') + '</ul>'
+      // The actionable `gap` dimensions now surface in the "What to close"
+      // action queue at the top of the tab, so the full per-dimension scorecard
+      // collapses to one click here — the header still shows the gap/ok summary.
+      html: header + _auditExplain('quality')
+        + '<details style="margin-top:4px"><summary class="muted" style="cursor:pointer;font-size:0.82em">'
+        + 'Full rigor scorecard (' + dims.length + ' dimension' + (dims.length === 1 ? '' : 's') + ')</summary>'
+        + '<ul class="quality-check-list" style="list-style:none;padding-left:0;margin:8px 0 0 0">'
+        + dims.map(_renderQualityDimension).join('') + '</ul></details>'
     };
   }
 
@@ -4106,36 +4799,64 @@
   // Returns {state, html} for the #check-group-reproducibility mount's INNER
   // content (the mount div itself keeps its id/class; only its contents are
   // replaced) — same contract as _qualityCheckGroupHtml.
+  // Compact chip. study_audit is a STATIC contract check of the study.yaml +
+  // a few disk probes (schema canonical? composite resolves? claimed runs exist
+  // and still re-grade?) — NOT a re-run. For a healthy study it is all-green, so
+  // it collapses to one chip and only expands when something is wrong. A "no
+  // block" result means the slug isn't a top-level studies/<slug> entry (folded
+  // into an arm, renamed, or nested) → "not applicable", never "not reproducible".
   function _reproducibilityCheckGroupHtml(audit) {
     var e = escapeHtmlForTests;
-    var header = '<div class="check-group-header" style="display:flex;align-items:center;'
-      + 'gap:8px;flex-wrap:wrap"><strong>Reproducibility</strong> '
-      + '<span class="muted" style="font-size:0.85em">L0&ndash;L5 audit &mdash; '
-      + '<code>discovery_engine.study_audit</code></span>';
+    var wrap = function (inner) {
+      return '<div class="check-group-header" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+        + '<strong>Reproducibility contract</strong> '
+        + '<span class="muted" style="font-size:0.82em">static check of the study’s own artifacts &mdash; <code>study_audit</code></span>'
+        + inner + '</div>';
+    };
+    var chip = function (txt, bg, fg) {
+      return ' <span style="margin-left:auto;font-size:0.78em;font-weight:600;padding:2px 10px;border-radius:9999px;'
+        + 'background:' + bg + ';color:' + fg + '">' + txt + '</span>';
+    };
     if (!audit || audit.unavailable) {
-      var reason = (audit && audit.reason) || 'could not be computed';
-      return {
-        state: 'unavailable',
-        html: header + '</div><p class="empty-message">unavailable(' + e(reason) + ')</p>'
-      };
+      var reason = String((audit && audit.reason) || 'could not be computed');
+      if (/no block for/i.test(reason)) {
+        return { state: 'empty',
+          html: wrap(chip('not applicable', 'var(--subtle, #f1f5f9)', 'var(--text-muted, #475569)'))
+            + '<p class="muted" style="font-size:0.82em;margin:7px 0 0">This slug isn’t a top-level '
+            + '<code>studies/&lt;slug&gt;</code> entry, so there’s no contract to check — it was most '
+            + 'likely folded into an arm of another study, renamed, or is nested under an investigation.</p>' };
+      }
+      return { state: 'unavailable',
+        html: wrap(chip('unavailable', 'var(--subtle, #f1f5f9)', 'var(--text-muted, #475569)'))
+          + '<p class="muted" style="font-size:0.82em;margin:7px 0 0">' + e(reason) + '</p>' };
     }
     var checks = audit.checks || [];
     if (!checks.length) {
-      return {
-        state: 'empty',
-        html: header + '</div><p class="empty-message">No L0-L5 checks computed for this study.</p>'
-      };
+      return { state: 'empty', html: wrap(chip('no checks', 'var(--subtle, #f1f5f9)', 'var(--text-muted, #475569)')) };
     }
-    var groups = _groupAuditChecksByLevel(checks);
-    var summaryText = _summarizeAuditLevels(groups);
-    header += summaryText
-      ? ' <span class="muted" style="margin-left:auto;font-size:0.85em">' + e(summaryText) + '</span></div>'
-      : '</div>';
-    return {
-      state: 'ready',
-      html: header + '<ul class="audit-level-list" style="list-style:none;padding-left:0;margin:8px 0 0 0">'
-        + groups.map(_renderAuditLevelGroup).join('') + '</ul>'
-    };
+    var fails = checks.filter(function (c) { return c.status === 'fail'; });
+    var warns = checks.filter(function (c) { return c.status === 'warn'; });
+    var hardFails = fails.filter(function (c) { return c.tier === 'hard'; });
+    var worst = fails.length ? 'fail' : (warns.length ? 'warn' : 'pass');
+    if (worst === 'pass') {
+      return { state: 'ready', html: wrap(chip('✓ contract holds', '#d1fae5', '#065f46')) };
+    }
+    var statusChip = worst === 'fail'
+      ? chip('✗ ' + hardFails.length + ' hard failure' + (hardFails.length === 1 ? '' : 's'), 'var(--err-bg, #fee2e2)', 'var(--err-fg, #991b1b)')
+      : chip('⚠ ' + warns.length + ' warning' + (warns.length === 1 ? '' : 's'), 'var(--warn-bg, #fef3c7)', 'var(--warn-fg, #92400e)');
+    var flagged = fails.concat(warns);
+    var rows = flagged.map(function (c) {
+      var dot = c.status === 'fail' ? 'var(--err-fg, #dc2626)' : '#f59e0b';
+      return '<li style="margin-top:5px;line-height:1.4"><span style="color:' + dot + ';font-weight:700">●</span> '
+        + '<code style="font-size:0.8em">' + e(String(c.level || '')) + '</code> ' + e(String(c.name || ''))
+        + (c.detail ? '<div class="muted" style="margin:2px 0 0 16px;font-size:0.9em">' + e(String(c.detail)) + '</div>' : '')
+        + '</li>';
+    }).join('');
+    return { state: 'ready',
+      html: wrap(statusChip)
+        + '<details open style="margin-top:6px"><summary class="muted" style="cursor:pointer;font-size:0.82em">'
+        + flagged.length + ' check' + (flagged.length === 1 ? '' : 's') + ' to resolve</summary>'
+        + '<ul style="list-style:none;padding-left:0;margin:6px 0 0">' + rows + '</ul></details>' };
   }
 
   var _reproducibilityChecksLoaded = false;
@@ -4222,40 +4943,54 @@
   // Returns {state, html} for the #audit-sufficiency mount's INNER content —
   // same {state, html} contract as _qualityCheckGroupHtml /
   // _reproducibilityCheckGroupHtml.
+  // Compact. test_audit grades the TEST SET's pre-registration rigor from the
+  // authored study.yaml (not the runs), so it reads the same across runs of a
+  // locked suite. Show one gate verdict + ONLY the flagged axes (each with its
+  // "what to fix" detail); roll the met / not-assessable axes into one line
+  // instead of a paragraph each. (workbench feedback: too long / felt pre-rendered)
   function _sufficiencyCheckGroupHtml(report) {
     var e = escapeHtmlForTests;
-    var header = '<div class="check-group-header" style="display:flex;align-items:center;'
-      + 'gap:8px;flex-wrap:wrap"><strong>Sufficiency</strong> '
-      + '<span class="muted" style="font-size:0.85em">is the Test set itself rigorous &mdash; '
-      + '<code>viva_superpowers.test_audit</code></span>';
+    var wrap = function (gateChip) {
+      return '<div class="check-group-header" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+        + '<strong>Test-suite sufficiency</strong> '
+        + '<span class="muted" style="font-size:0.82em">is the test set itself rigorous &mdash; <code>test_audit</code></span>'
+        + gateChip + '</div>';
+    };
     if (!report || report.unavailable) {
       var reason = (report && report.reason) || 'could not be computed';
-      return {
-        state: 'unavailable',
-        html: header + '</div><p class="empty-message">unavailable(' + e(reason) + ')</p>'
-      };
+      return { state: 'unavailable',
+        html: wrap('') + '<p class="muted" style="font-size:0.82em;margin:7px 0 0">unavailable(' + e(reason) + ')</p>' };
     }
     var gate = String(report.gate || 'pass').toLowerCase();
     var gc = _AUDIT_GATE_COLORS[gate] || _AUDIT_GATE_COLORS.pass;
-    header += ' <span class="outcome-chip" style="margin-left:auto;font-size:0.78em;font-weight:600;'
-      + 'padding:2px 9px;border-radius:9999px;background:' + gc.bg + ';color:' + gc.fg + '">gate: '
-      + e(gate) + '</span></div>';
-    var groups = report.groups || {};
+    var gateChip = ' <span style="margin-left:auto;font-size:0.78em;font-weight:600;padding:2px 10px;border-radius:9999px;'
+      + 'background:' + gc.bg + ';color:' + gc.fg + '">gate: ' + e(gate) + '</span>';
+    var note = '<div class="muted" style="font-size:0.82em;margin:4px 0 2px">Grades the test set’s '
+      + 'pre-registration rigor — read from the authored tests, not the run results.</div>';
     var axes = [];
-    Object.keys(groups).forEach(function(g) {
-      ((groups[g] && groups[g].axes) || []).forEach(function(ax) { axes.push(ax); });
-    });
+    var groups = report.groups || {};
+    Object.keys(groups).forEach(function (g) { ((groups[g] && groups[g].axes) || []).forEach(function (ax) { axes.push(ax); }); });
     if (!axes.length) {
-      return {
-        state: 'empty',
-        html: header + '<p class="empty-message">No sufficiency axes computed for this study.</p>'
-      };
+      return { state: 'empty', html: wrap(gateChip) + note + '<p class="muted" style="font-size:0.85em">No tests to audit yet.</p>' };
     }
-    return {
-      state: 'ready',
-      html: header + '<ul class="audit-axis-list" style="list-style:none;padding-left:0;margin:8px 0 0 0">'
-        + axes.map(_renderAuditSufficiencyAxis).join('') + '</ul>'
-    };
+    var flagged = [], met = 0, na = 0;
+    axes.forEach(function (ax) {
+      var cls = outcomeClass(ax && ax.verdict);
+      if (cls === 'met') met++;
+      else if (cls === 'not-assessable') na++;
+      else flagged.push(ax);
+    });
+    var rollBits = [];
+    if (met) rollBits.push(met + ' met');
+    if (na) rollBits.push(na + ' not assessable');
+    var roll = rollBits.length ? '<div class="muted" style="font-size:0.8em;margin-top:6px">' + e(rollBits.join(' · ')) + '</div>' : '';
+    if (!flagged.length) {
+      return { state: 'ready', html: wrap(gateChip) + note
+        + '<div style="font-size:0.88em;color:var(--ok-fg, #166534);margin-top:4px">✓ no sufficiency gaps — the test set is adequately rigorous.</div>' + roll };
+    }
+    return { state: 'ready', html: wrap(gateChip) + note
+      + '<ul class="audit-axis-list" style="list-style:none;padding-left:0;margin:6px 0 0 0">'
+      + flagged.map(_renderAuditSufficiencyAxis).join('') + '</ul>' + roll };
   }
 
   var _auditSufficiencyLoaded = false;
@@ -4328,7 +5063,8 @@
     var decision = sourcing.decision || '—';
     var modules = Array.isArray(sourcing.modules) ? sourcing.modules : [];
     var reqs = Array.isArray(requires) ? requires : [];
-    var summary = '<div class="sourcing-decision muted" style="font-size:0.9em;margin:6px 0 2px 0">'
+    var summary = _auditExplain('sourcing')
+      + '<div class="sourcing-decision muted" style="font-size:0.9em;margin:6px 0 2px 0">'
       + '<strong style="color:var(--text-muted, #334155)">' + e(decision) + '</strong>'
       + (modules.length ? ' &middot; ' + e(modules.join(', ')) : '')
       + (reqs.length ? ' &nbsp;<span title="required capabilities">requires: ' + e(reqs.join(', ')) + '</span>' : '')
@@ -4437,20 +5173,227 @@
       if (sev.error) counts.push(sev.error + ' error' + (sev.error === 1 ? '' : 's'));
       if (sev.warning) counts.push(sev.warning + ' warning' + (sev.warning === 1 ? '' : 's'));
       if (sev.info) counts.push(sev.info + ' note' + (sev.info === 1 ? '' : 's'));
+      // A ready-to-paste prompt so a human or an agent can act on the gaps directly.
+      var copyText = '[study ' + slug + '] Close these ' + gaps + ' report-linter readiness gap'
+        + (gaps === 1 ? '' : 's') + ':\n'
+        + findings.map(function (f, i) {
+            var fx = f.fix || f.hint || f.suggestion || '';
+            return (i + 1) + '. [' + (f.severity || 'info') + '] ' + (f.message || '')
+              + (f.field_path ? ' (' + f.field_path + ')' : '') + (fx ? '\n   fix: ' + fx : '');
+          }).join('\n');
+      // Collapsed by default when there are many gaps, so the tab reads as a summary, not a wall.
       _setAll(
         '<div style="border:1px solid var(--warn-border, #fde68a);background:var(--warn-bg, #fffbeb);border-radius:8px;padding:12px 14px">'
-        + '<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">'
+        + '<details' + (gaps <= 3 ? ' open' : '') + '>'
+        + '<summary style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;cursor:pointer">'
         + '<strong style="color:' + headColor + ';font-size:1.02em">⚠ ' + gaps + ' readiness gap'
         + (gaps === 1 ? '' : 's') + ' to close</strong>'
         + '<span class="muted" style="font-size:0.82em">' + _esc(counts.join(' · ')) + '</span>'
-        + '<span class="muted" style="font-size:0.82em;margin-left:auto">code-computed — report linter (deterministic)</span>'
-        + '</div>' + groups + '</div>');
+        + '<button type="button" class="audit-copy-gaps" title="Copy the gaps as a prompt an agent can act on" '
+        + 'style="margin-left:auto;font-size:0.8em;padding:2px 9px;border:1px solid var(--border, #cbd5e1);'
+        + 'border-radius:6px;background:var(--surface, #fff);cursor:pointer">⧉ Copy for agent</button>'
+        + '</summary>'
+        + '<div class="muted" style="margin:2px 0 0;font-size:0.78em">code-computed — report linter (deterministic)</div>'
+        + _auditExplain('readiness')
+        + groups + '</details></div>');
+      hosts.forEach(function (h) {
+        var btn = h.querySelector('.audit-copy-gaps');
+        if (!btn) return;
+        btn.addEventListener('click', function (ev) {
+          ev.preventDefault(); ev.stopPropagation();
+          var done = function () { var o = btn.textContent; btn.textContent = '✓ Copied'; setTimeout(function () { btn.textContent = o; }, 1200); };
+          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(copyText).then(done).catch(done); else done();
+        });
+      });
     }).catch(function () { /* allow retry on next tab open (no host marked done) */ });
   }
   window._renderAuditReadiness = _renderAuditReadiness;
 
+  // ── Audit status strip — the honest headline, read straight off the spec ──
+  // One compact row answering "where does this study stand": the reconciled
+  // confidence, the code-computed verdict (+ its test counts), the severity
+  // gate, and the pins-vs-acceptance split — plus a loud flag when the authored
+  // verdict diverges from the computed one. All fields are server-enriched onto
+  // the spec (study_spec.load_study_detail_spec); this renders them, never
+  // recomputes. (workbench feedback: make the audit a standard status surface.)
+  function _auditChip(label, value, bg, fg, title) {
+    return '<span title="' + (title ? escapeHtmlForTests(title) : '') + '" '
+      + 'style="display:inline-flex;align-items:baseline;gap:6px;font-size:0.82em;'
+      + 'padding:4px 11px;border-radius:9999px;background:' + bg + ';color:' + fg
+      + ';border:1px solid rgba(100,116,139,0.18)' + (title ? ';cursor:help' : '') + '">'
+      + (label ? '<span style="opacity:0.72;font-weight:500">' + label + '</span>' : '')
+      + '<strong>' + value + '</strong></span>';
+  }
+  function _renderAuditStatusStrip(spec) {
+    var host = document.getElementById('audit-status-strip');
+    if (!host || !spec) return;
+    var e = escapeHtmlForTests;
+    var chips = [];
+    var CONF = { accepted: ['#d1fae5', '#065f46'], investigating: ['#dbeafe', '#1e40af'],
+      refuted: ['#fee2e2', '#991b1b'], planned: ['#f1f5f9', '#475569'] };
+    var conf = String(spec.confidence || '').toLowerCase();
+    if (conf) { var cc = CONF[conf] || CONF.planned; chips.push(_auditChip('confidence', e(String(spec.confidence)), cc[0], cc[1],
+      'How settled the conclusion is — Accepted: supported by the evidence · Investigating: still being checked · Refuted: disproven · Planned: not started.')); }
+    var cgv = spec.computed_gate_verdict || {};
+    var VRD = { passed: ['#d1fae5', '#065f46'], failed: ['#fee2e2', '#991b1b'],
+      needs_calibration: ['#fef3c7', '#92400e'], blocked: ['#f1f5f9', '#475569'],
+      not_started: ['#f1f5f9', '#475569'] };
+    var verd = String(cgv.result || '').toLowerCase();
+    if (cgv.result) {
+      var vc = VRD[verd] || VRD.not_started;
+      var cnt = cgv.counts || {};
+      var cp = [];
+      if (cnt.PASS) cp.push(cnt.PASS + ' passed');
+      if (cnt.FAIL) cp.push(cnt.FAIL + ' failed');
+      if (cnt.SKIP) cp.push(cnt.SKIP + ' skipped');
+      chips.push(_auditChip('verdict', e(String(cgv.result).replace(/_/g, ' '))
+        + (cp.length ? ' · ' + cp.join(' · ') : ''), vc[0], vc[1],
+        'The code-computed pass/fail over this study’s acceptance tests, read straight from the recorded run.'));
+    }
+    var g = spec.gate || {};
+    var GT = { pass: ['#d1fae5', '#065f46'], warn: ['#fef3c7', '#92400e'], fail: ['#fee2e2', '#991b1b'] };
+    if (g.status) { var gc2 = GT[g.status] || GT.warn; chips.push(_auditChip('severity gate', e(String(g.status)), gc2[0], gc2[1],
+      'Whether any HARD-severity test mismatched. Only hard mismatches fail; softer drifts warn.')); }
+    var vcs = spec.verdict_count_split || {};
+    if (vcs.label) chips.push(_auditChip('', e(String(vcs.label)), 'var(--subtle, #f8fafc)', 'var(--text-muted, #334155)',
+      'Pins = regression guards (things that should NOT change). Acceptance = the criteria that decide the scientific claim. Shown as passed / total.'));
+    var ps = spec.preregistration_status || {};
+    if (ps.preregistered) chips.push(_auditChip('', 'pre-registered ✓', '#eef2ff', '#3730a3',
+      'The acceptance tests were registered BEFORE the run, so a pass can’t be cherry-picked after seeing the result.'));
+    // Plain-English one-liner: what this status means and whether anything needs doing.
+    var summary;
+    if (cgv.diverges_from_authored) {
+      summary = '⚠ The written verdict and the code-computed one disagree — reconcile them before relying on this result.';
+    } else if (verd === 'passed' && conf === 'accepted') {
+      summary = '✓ Every acceptance criterion passes and the conclusion is accepted — nothing here needs your attention.';
+    } else if (verd === 'passed' && conf === 'investigating') {
+      summary = 'The acceptance criteria pass, but the conclusion is still marked “Investigating” (not locked). Use the gaps below to settle it, or accept it on the Decide tab.';
+    } else if (verd === 'failed') {
+      summary = 'An acceptance criterion failed — the study doesn’t yet support its claim. The gaps below say what to fix.';
+    } else if (verd === 'needs_calibration') {
+      summary = 'Some criteria pass but the model needs calibration before the claim holds — see the gaps below.';
+    } else if (verd === 'blocked' || verd === 'not_started' || !cgv.result) {
+      summary = 'No acceptance criterion has a graded result yet — run the tests (Behavioral tests, below) to establish a verdict.';
+    } else {
+      summary = '';
+    }
+    var strip = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' + chips.join('') + '</div>';
+    if (summary) {
+      strip += '<div style="margin-top:9px;font-size:0.88em;line-height:1.5;color:var(--text, #1e293b)">' + summary + '</div>';
+    }
+    if (!chips.length) {
+      strip = '<div class="muted" style="font-size:0.88em">Not yet evaluated — run the tests to establish a verdict.</div>';
+    }
+    // A small glossary so the terms are learnable in place, not guessed at.
+    var glossary = '<details style="margin-top:9px"><summary class="muted" style="cursor:pointer;font-size:0.78em">What do these mean?</summary>'
+      + '<dl style="margin:6px 0 0;font-size:0.8em;color:var(--text-muted, #475569);line-height:1.5">'
+      + '<div><strong>confidence</strong> — how settled the conclusion is (Accepted / Investigating / Refuted / Planned).</div>'
+      + '<div><strong>verdict</strong> — the code-computed pass/fail over the acceptance tests, from the recorded run.</div>'
+      + '<div><strong>acceptance</strong> — the criteria that decide the scientific claim (passed / total); <strong>pins</strong> are regression guards.</div>'
+      + '<div><strong>severity gate</strong> — fails only on a hard-severity test mismatch; softer drifts warn.</div>'
+      + '<div><strong>pre-registered</strong> — the tests were fixed before the run, so a pass isn’t cherry-picked.</div>'
+      + '</dl></details>';
+    host.innerHTML = '<div style="border:1px solid var(--border, #e2e8f0);background:var(--card, #fff);border-radius:10px;padding:12px 14px">'
+      + '<div style="font-size:0.72em;letter-spacing:0.04em;text-transform:uppercase;color:var(--text-muted, #64748b);margin-bottom:8px">Study status</div>'
+      + strip + glossary + '</div>';
+  }
+  window._renderAuditStatusStrip = _renderAuditStatusStrip;
+
+  // ── Action queue — ONE ranked "what to close" list ───────────────────────
+  // Merges the two actionable, per-study engine signals into a single list a
+  // reviewer (or an agent) can work top-down: the report-linter readiness gaps
+  // (deterministic file-completeness) + the rigor scorecard's `gap` dimensions
+  // (scientific-hygiene to-dos). Errors/gaps first, then warnings, then notes;
+  // each item names what to fix, with one "Copy for agent" for the whole queue.
+  // Replaces the standalone readiness block as the Audit tab's actionable core.
+  function _renderAuditActionQueue(spec) {
+    var hosts = ['audit-readiness', 'decide-readiness']
+      .map(function (id) { return document.getElementById(id); })
+      .filter(function (h) { return h && !h._queueDone; });
+    if (!hosts.length) return;
+    var setAll = function (html) { hosts.forEach(function (h) { h.innerHTML = html; h._queueDone = true; }); };
+    var slug = hosts[0].getAttribute('data-slug') || (spec && spec.name) || studyName() || '';
+    Promise.all([
+      _reportLint().catch(function () { return { findings: [] }; }),
+      fetch(_assuranceUrl('study-rigor', slug), { headers: { Accept: 'application/json' } })
+        .then(function (r) { return r.json(); }).catch(function () { return {}; })
+    ]).then(function (res) {
+      var lint = res[0] || {}; var rigor = res[1] || {};
+      var items = [];
+      (lint.findings || []).filter(function (f) { return (f.study || '') === slug; }).forEach(function (f) {
+        var sev = f.severity || 'info';
+        items.push({ rank: sev === 'error' ? 0 : (sev === 'warning' ? 1 : 2), sev: sev,
+          source: 'readiness', label: f.message || '', fix: f.fix || f.hint || f.suggestion || '', field: f.field_path || '' });
+      });
+      (rigor.dimensions || []).forEach(function (d) {
+        if (String(d.severity || '').toLowerCase() !== 'gap') return;
+        items.push({ rank: 0, sev: 'gap', source: 'rigor',
+          label: (d.label || d.id || ''), fix: d.detail || '', field: '' });
+      });
+      if (!items.length) {
+        setAll('<div style="display:flex;align-items:center;gap:8px;padding:10px 13px;border:1px solid #bbf7d0;'
+          + 'background:var(--ok-bg, #f0fdf4);border-radius:8px;font-size:0.9em;color:var(--ok-fg, #166534)">'
+          + '<strong>✓ Nothing to close</strong><span>No readiness gaps or rigor gaps — this study is review-ready.</span></div>');
+        return;
+      }
+      items.sort(function (a, b) { return a.rank - b.rank; });
+      var toClose = items.filter(function (i) { return i.rank < 2; }).length;
+      var notes = items.length - toClose;
+      var sevDot = function (i) {
+        return (i.sev === 'error' || i.sev === 'gap') ? 'var(--err-fg, #dc2626)'
+          : (i.sev === 'warning' ? '#f59e0b' : 'var(--info-fg, #3b82f6)');
+      };
+      var srcTag = function (i) {
+        return '<code style="font-size:0.72em;color:var(--text-muted, #94a3b8)">' + _esc(i.source)
+          + (i.sev === 'gap' ? '·gap' : (i.sev === 'error' ? '·error' : (i.sev === 'warning' ? '·warn' : '·note'))) + '</code>';
+      };
+      var rows = items.map(function (i) {
+        var loc = i.field ? ' <code style="font-size:0.78em;color:var(--text-muted, #94a3b8)">' + _esc(i.field) + '</code>' : '';
+        return '<li style="margin-top:6px;line-height:1.4"><span style="color:' + sevDot(i) + ';font-weight:700">●</span> '
+          + srcTag(i) + ' ' + _esc(i.label) + loc
+          + (i.fix ? '<div class="muted" style="margin:2px 0 0 18px;font-size:0.92em">→ ' + _esc(i.fix) + '</div>' : '')
+          + '</li>';
+      }).join('');
+      var copyText = '[study ' + slug + '] Close these ' + toClose + ' audit item'
+        + (toClose === 1 ? '' : 's') + ':\n'
+        + items.map(function (i, n) {
+            return (n + 1) + '. [' + i.source + '/' + i.sev + '] ' + i.label
+              + (i.field ? ' (' + i.field + ')' : '') + (i.fix ? '\n   fix: ' + i.fix : '');
+          }).join('\n');
+      var headColor = items.some(function (i) { return i.sev === 'error' || i.sev === 'gap'; })
+        ? 'var(--err-fg, #dc2626)' : 'var(--warn-fg, #92400e)';
+      var countBits = [];
+      if (toClose) countBits.push(toClose + ' to close');
+      if (notes) countBits.push(notes + ' note' + (notes === 1 ? '' : 's'));
+      setAll(
+        '<div style="border:1px solid var(--warn-border, #fde68a);background:var(--warn-bg, #fffbeb);border-radius:8px;padding:12px 14px">'
+        + '<details' + (toClose <= 3 ? ' open' : '') + '>'
+        + '<summary style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;cursor:pointer">'
+        + '<strong style="color:' + headColor + ';font-size:1.02em">⚑ What to close</strong>'
+        + '<span class="muted" style="font-size:0.82em">' + _esc(countBits.join(' · ')) + '</span>'
+        + '<button type="button" class="audit-copy-gaps" title="Copy the queue as a prompt an agent can act on" '
+        + 'style="margin-left:auto;font-size:0.8em;padding:2px 9px;border:1px solid var(--border, #cbd5e1);'
+        + 'border-radius:6px;background:var(--surface, #fff);cursor:pointer">⧉ Copy for agent</button>'
+        + '</summary>'
+        + '<div class="muted" style="margin:2px 0 0;font-size:0.78em">readiness gaps (report linter) + rigor gaps (scorecard) — the actionable items, ranked</div>'
+        + '<ul style="margin:6px 0 0;padding:0;list-style:none">' + rows + '</ul>'
+        + '</details></div>');
+      hosts.forEach(function (h) {
+        var btn = h.querySelector('.audit-copy-gaps');
+        if (!btn) return;
+        btn.addEventListener('click', function (ev) {
+          ev.preventDefault(); ev.stopPropagation();
+          var done = function () { var o = btn.textContent; btn.textContent = '✓ Copied'; setTimeout(function () { btn.textContent = o; }, 1200); };
+          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(copyText).then(done).catch(done); else done();
+        });
+      });
+    }).catch(function () { /* allow retry on next tab open */ });
+  }
+  window._renderAuditActionQueue = _renderAuditActionQueue;
+
   function _loadAudit(spec) {
-    _renderAuditReadiness(spec);
+    _renderAuditStatusStrip(spec);
+    _renderAuditActionQueue(spec);
     _loadAuditSufficiency(spec);
     _loadQualityChecks(spec);
     _loadReproducibilityChecks(spec);
@@ -4684,12 +5627,15 @@
     if (!roll) {
       tests.forEach(function (t) {
         var o = t && t.name ? outcomes[t.name] : null;
-        if (o && o.result === 'PASS') passed++;
+        // Control-aware: a negative control counts as passed when it FAILED as
+        // designed (#2092).
+        if (o && _effectiveResult(t, o.result) === 'PASS') passed++;
       });
     }
 
     var e = escapeHtmlForTests;
-    var html = '<div style="font-weight:600">' + passed + '/' + total + ' gates passed</div>';
+    var html = '<div style="font-weight:600">' + passed + '/' + total + ' gates passed</div>'
+      + _auditExplain('gates');
 
     // Task 4.2 (fixed): tie Tests to the Decision — a short line naming the
     // pipeline_gate's proceed condition and the SAME 3-state gate status
@@ -4748,6 +5694,44 @@
     SKIP: ['var(--warn-bg, #fef3c7)', 'var(--warn-fg, #92400e)', '⏭ SKIP'],
     PARTIAL: ['var(--warn-border, #fde68a)', 'var(--warn-fg, #92400e)', '◐ PARTIAL']
   };
+
+  // A negative/diagnostic control is DESIGNED to fail: its FAIL is the desired
+  // behaviour. Mirrors discovery_engine.study.verdict.is_expected_fail (and
+  // lib/gate_rigor) — a test with expected_result: fail/failed, classification:
+  // diagnostic, or control: negative. (#2092)
+  function _isExpectedFail(test) {
+    if (!test || typeof test !== 'object') return false;
+    var er = String(test.expected_result || '').trim().toLowerCase();
+    if (er === 'fail' || er === 'failed') return true;
+    if (String(test.classification || '').trim().toLowerCase() === 'diagnostic') return true;
+    if (String(test.control || '').trim().toLowerCase() === 'negative') return true;
+    return false;
+  }
+
+  // The result pill for a test, control-aware. For a control, a FAIL reads amber
+  // "EXPECTED FAIL" (it behaved) and a PASS reads red "UNEXPECTED PASS" (it did
+  // not discriminate) — matching lib/behavior_test_card._result_pill, so the
+  // Tests tab never shows a behaving control as a plain red FAIL.
+  function _testResultPill(test, result) {
+    var res = String(result || '').toUpperCase();
+    if (_isExpectedFail(test)) {
+      if (res === 'FAIL') return ['var(--warn-bg, #fef3c7)', 'var(--warn-fg, #92400e)', '✓ EXPECTED FAIL'];
+      if (res === 'PASS') return ['var(--err-bg, #fee2e2)', 'var(--err-fg, #991b1b)', '✗ UNEXPECTED PASS'];
+      if (_TEST_RESULT_PILL[res]) return [_TEST_RESULT_PILL[res][0], _TEST_RESULT_PILL[res][1], 'EXPECTED FAIL · ' + res];
+    }
+    return _TEST_RESULT_PILL[res] || null;
+  }
+
+  // The result that counts toward pass/fail for a test, control-aware: a
+  // control's FAIL counts as PASS, its PASS counts as FAIL. (#2092)
+  function _effectiveResult(test, result) {
+    var res = String(result || '').toUpperCase();
+    if (_isExpectedFail(test)) {
+      if (res === 'FAIL') return 'PASS';
+      if (res === 'PASS') return 'FAIL';
+    }
+    return res;
+  }
 
   // Classification badge tint — mirrors the four-way border colour the
   // server template already uses for the <li> left border (primary/
@@ -4895,7 +5879,7 @@
     var vKey = (axis && axis.verdict) || 'ungraded';
     var vColor = (_RC_GL[vKey] || _RC_GL.ungraded)[0];
     var vLabel = _TEST_VERDICT_LABEL[vKey] || _TEST_VERDICT_LABEL.ungraded;
-    var resPill = outcome && _TEST_RESULT_PILL[outcome.result];
+    var resPill = outcome && _testResultPill(test, outcome.result);
 
     // 1. Header — name · classification badge · verdict chip · result pill.
     var header = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
@@ -5023,10 +6007,6 @@
 
   function loadTestsTab(spec) {
     var cfg = (spec && spec.tests) || {};
-    var autoEl = document.getElementById('tests-auto-discover');
-    var dsEl = document.getElementById('tests-data-source');
-    if (autoEl) autoEl.textContent = String(cfg.auto_discover !== undefined ? cfg.auto_discover : true);
-    if (dsEl) dsEl.textContent = cfg.data_source || 'latest_run';
     var summary = document.getElementById('tests-summary');
     if (!summary) return;
 
@@ -5068,7 +6048,7 @@
         ' <span class="muted">(' + ((lr.duration_s || 0).toFixed(2)) + 's' +
         (lr.timestamp ? ', ' + lr.timestamp : '') + ')</span>';
     } else {
-      summary.textContent = '— no test results yet — click "Run tests" to execute them or check the runs[] section in study.yaml';
+      summary.textContent = 'Not run yet — click "Run tests" to grade the acceptance tests against the latest run.';
     }
 
     // Severity-aware study gate (spec.gate from run_dir/report.json): a single
@@ -5827,6 +6807,19 @@
       var _ev = new URLSearchParams(window.location.search).get('ev');
       if (_ev) _gotoEvidence(_ev);
     } catch (_e2) { /* ignore */ }
+    // Embedded in the Study tab? Reveal the inline "← Back" in the header and
+    // wire it to the parent panel's studies list (same-origin iframe, so
+    // window.parent.StudyPanel is reachable). Hidden on a standalone page.
+    try {
+      var _bk = document.getElementById('study-back-embed');
+      if (_bk && window.parent && window.parent !== window &&
+          window.parent.StudyPanel && typeof window.parent.StudyPanel.backToList === 'function') {
+        _bk.style.display = 'inline-flex';
+        _bk.addEventListener('click', function () {
+          try { window.parent.StudyPanel.backToList(); } catch (e) { /* ignore */ }
+        });
+      }
+    } catch (_e3) { /* cross-origin / no parent — leave Back hidden */ }
   }
 
   // ── item 69 — baseline composite select: populate from the live registry,
