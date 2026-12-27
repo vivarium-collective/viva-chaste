@@ -26,6 +26,10 @@ dependencies = [
 [project.optional-dependencies]
 # Dashboard / workspace integration (vivarium-workbench is not on PyPI; install
 # from a sibling checkout). Not needed to run the wrapper or its composites.
+# Dashboard / workspace integration: this hybrid repo also holds the studies
+# workspace (workspace.yaml + workspace/), so it carries the full investigation
+# stack behind this extra. The default install stays lean (sim-only); CI's
+# canonical `.[dev]` pulls this in via the self-reference below.
 workspace = [
     "bigraph-viz>=2.0.3",
     "pyyaml>=6.0",
@@ -33,8 +37,11 @@ workspace = [
     "jinja2>=3.1",
     "pypdf>=4.0",
     "vivarium-workbench",
+    "viva-discovery-engine",
 ]
-dev = ["pytest", "pyyaml", "jsonschema", "matplotlib", "plotly", "bigraph-viz2"]
+# `dev` self-references the workspace extra so the drift-guarded, template-generated
+# CI (which installs `.[dev]`) gets the framework without editing the workflow.
+dev = ["pytest", "pyyaml", "jsonschema", "matplotlib", "plotly", "bigraph-viz2", "pbg-chaste[workspace]"]
 
 [tool.uv.sources]
 viva-superpowers = { git = "https://github.com/vivarium-collective/viva-superpowers.git", branch = "main" }
@@ -43,11 +50,20 @@ viva-superpowers = { git = "https://github.com/vivarium-collective/viva-superpow
 # `workspace` extra) instead of failing with "not found in the package
 # registry". Local development still uses an editable install in the venv.
 vivarium-workbench = { git = "https://github.com/vivarium-collective/vivarium-workbench.git", branch = "main" }
+viva-discovery-engine = { git = "https://github.com/vivarium-collective/discovery-engine.git", branch = "main" }
 
 [project.urls]
 Homepage = "https://github.com/vivarium-collective/pbg-chaste"
 Issues = "https://github.com/vivarium-collective/pbg-chaste/issues"
 Upstream = "https://github.com/Chaste/Chaste"
+
+[tool.uv]
+# vivarium-workbench caps viva-discovery-engine by semver policy; resolve DE from
+# git main so this workspace tracks the current engine (matches the other viva
+# workspaces).
+override-dependencies = [
+    "viva-discovery-engine @ git+https://github.com/vivarium-collective/discovery-engine.git@main",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["pbg_chaste"]
